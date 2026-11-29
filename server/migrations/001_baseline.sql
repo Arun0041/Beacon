@@ -1,3 +1,8 @@
+-- 001_baseline: initial schema (moved verbatim from src/schema.sql when the
+-- versioned migration runner was introduced). Uses IF NOT EXISTS throughout
+-- so databases created by the old idempotent script upgrade in place with
+-- all records preserved.
+
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 CREATE TABLE IF NOT EXISTS sos_reports (

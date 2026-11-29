@@ -77,21 +77,52 @@ export function canonicalJson(value: unknown): string {
   return result;
 }
 
+/**
+ * Keys excluded from signing: signatures cover application data only.
+ * `verified`/`legacy` are transport/presentation annotations attached after
+ * the fact by clients and the server.
+ */
+const UNSIGNED_KEYS = ["sig", "serverSig", "verified", "legacy"] as const;
+
+function stripUnsigned(record: Record<string, unknown>): Record<string, unknown> {
+  const copy = { ...record };
+  for (const key of UNSIGNED_KEYS) delete copy[key];
+  return copy;
+}
+
 export function signRecord(record: object, privateKey: Uint8Array): string {
-  const withoutSig = { ...(record as Record<string, unknown>) };
-  delete withoutSig.sig;
-  delete withoutSig.serverSig;
+  const withoutSig = stripUnsigned(record as Record<string, unknown>);
   const message = new TextEncoder().encode(canonicalJson(withoutSig));
   return b64(ed25519.sign(message, privateKey));
+}
+
+/**
+ * Device-id binding for signed events: the author's deviceId must be the
+ * fingerprint of the embedded signing key. Mirrors createIdentity's
+ * derivation so clients and the server agree on identity without a registry.
+ */
+export function deviceIdFromKey(signingPublicKey: Uint8Array): string {
+  return b64(sha256(signingPublicKey).slice(0, 16));
+}
+
+/**
+ * Sign a versioned application event (Phase 1 envelope). Deterministic:
+ * RFC 8785 canonical JSON of the envelope minus `sig`, Ed25519-signed.
+ */
+export function signEvent(event: Record<string, unknown>, privateKey: Uint8Array): string {
+  return signRecord(event, privateKey);
+}
+
+/** Verify an event envelope against the author's claimed signing key. */
+export function verifyEvent(event: Record<string, unknown>, publicKey: Uint8Array): boolean {
+  return verifyRecord(event, publicKey);
 }
 
 export function verifyRecord(record: object, publicKey: Uint8Array): boolean {
   const value = record as Record<string, unknown>;
   if (typeof value.sig !== "string") return false;
   try {
-    const withoutSig = { ...value };
-    delete withoutSig.sig;
-    delete withoutSig.serverSig;
+    const withoutSig = stripUnsigned(value);
     const message = new TextEncoder().encode(canonicalJson(withoutSig));
     return ed25519.verify(fromB64(value.sig), message, publicKey);
   } catch {

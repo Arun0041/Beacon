@@ -8,6 +8,7 @@ import { CENTRE } from "../../lib/config";
 import { getLocation } from "../../lib/geo";
 import { toast } from "../../lib/toast";
 import Onboarding from "./Onboarding";
+import OfficialAlertBanner from "./OfficialAlertBanner";
 
 export default function FieldLayout() {
   const me = useNet((s) => s.me);
@@ -64,6 +65,7 @@ export default function FieldLayout() {
   return (
     <div className="flex h-dvh flex-col bg-bg text-ink">
       <TopBar />
+      <OfficialAlertBanner />
       <main className="min-h-0 flex-1">
         <Outlet />
       </main>

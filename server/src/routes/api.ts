@@ -1,12 +1,19 @@
 import { Router } from "express";
+import { can } from "@beacon/shared";
+import { z } from "zod";
+import { ShelterInputSchema, RequestKindSchema, SosStatusV2Schema } from "@beacon/shared";
 import { pool } from "../db.js";
 import { bus } from "../events.js";
 import { dbscan, type Pt } from "../dbscan.js";
+import { asyncHandler } from "../http.js";
+import { log } from "../logger.js";
+import { optionalAuth, requirePermission } from "./auth.js";
+import { audit } from "../audit.js";
+import { reqId } from "../http.js";
+import { serverIdentity, serverSignEvent } from "../identity.js";
+import { randomUUID } from "node:crypto";
 
 export const api = Router();
-
-const SEVERITIES = ["critical", "high", "medium", "low"];
-const STATUSES = ["open", "acknowledged", "dispatched", "rescued"];
 
 type SosRow = {
   id: string;
@@ -20,6 +27,14 @@ type SosRow = {
   ice: string | null;
   status: string;
   created_at: Date;
+  event_id: string | null;
+  incident_id: string | null;
+  category: string | null;
+  affected_count: number | null;
+  gps_accuracy: number | null;
+  revision: number;
+  cancelled_at: Date | null;
+  verified: boolean;
 };
 
 function rowToSos(r: SosRow) {
@@ -43,271 +58,294 @@ function rowToSos(r: SosRow) {
     status: r.status,
     ts: new Date(r.created_at).getTime(),
     ice,
+    // phase 1 additions
+    verified: r.verified,
+    legacy: !r.verified && r.event_id === null,
+    eventId: r.event_id,
+    incidentId: r.incident_id,
+    category: r.category,
+    affectedCount: r.affected_count,
+    gpsAccuracy: r.gps_accuracy,
+    revision: r.revision,
+    cancelled: r.cancelled_at !== null,
   };
 }
 
+/* Liveness: process is up. No DB dependency — safe for any orchestrator. */
 api.get("/health", (_req, res) => {
-  res.json({ ok: true, time: new Date().toISOString(), uptime: process.uptime() });
+  res.json({ ok: true, protocol: 2, time: new Date().toISOString(), uptime: process.uptime() });
 });
 
-/* ---------------- Data mule ingest ----------------
- * A phone (or any mesh node) that reaches connectivity pushes its full
- * local CRDT state here. All writes are idempotent (client UUIDs are PKs).
- */
-api.post("/sync", async (req, res) => {
-  const { deviceId, sos = [], hazards = [], checkins = [], removed = [] } = req.body ?? {};
-  if (!deviceId) return res.status(400).json({ error: "deviceId required" });
-
-  try {
-    let pushed = 0;
-
-    for (const s of sos) {
-      if (!s?.id || !isFinite(s.lat) || !isFinite(s.lng)) continue;
-      if (!SEVERITIES.includes(s.severity)) continue;
-      const r = await pool.query(
-        `INSERT INTO sos_reports (id, kind, lat, lng, severity, tags, note, origin_device, ice, status, created_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10, to_timestamp($11/1000.0))
-         ON CONFLICT (id) DO UPDATE SET
-           kind = EXCLUDED.kind,
-           lat = EXCLUDED.lat, lng = EXCLUDED.lng,
-           severity = EXCLUDED.severity, tags = EXCLUDED.tags, note = EXCLUDED.note,
-           origin_device = EXCLUDED.origin_device, ice = EXCLUDED.ice
-         RETURNING id, (xmax = 0) AS inserted`,
-        // status deliberately not updated: the command centre owns triage state
-        [
-          String(s.id),
-          s.kind === "help" ? "help" : "emergency",
-          s.lat,
-          s.lng,
-          s.severity,
-          Array.isArray(s.tags) ? s.tags.map(String) : [],
-          String(s.note ?? ""),
-          String(s.origin ?? deviceId),
-          s.ice ? JSON.stringify(s.ice) : null,
-          STATUSES.includes(s.status) ? s.status : "open",
-          Number(s.ts) || Date.now(),
-        ],
-      );
-      if (r.rows[0]?.inserted) {
-        pushed++;
-        bus.emit("event", {
-          type: "sos.new",
-          id: s.id,
-          severity: s.severity,
-          lat: s.lat,
-          lng: s.lng,
-          origin: s.origin ?? deviceId,
-        });
-      }
+/* Readiness: the portal can actually serve traffic (DB reachable). */
+api.get(
+  "/ready",
+  asyncHandler(async (_req, res) => {
+    try {
+      await pool.query("SELECT 1");
+      res.json({ ok: true });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : "";
+      res.status(503).json({
+        ok: false,
+        error: "database unreachable",
+        ...(detail ? { detail } : {}),
+      });
     }
-
-    for (const h of hazards) {
-      if (!h?.id || !isFinite(h.lat) || !isFinite(h.lng)) continue;
-      if (!["flood", "fire", "rubble", "other"].includes(h.kind)) continue;
-      const r = await pool.query(
-        `INSERT INTO hazard_reports (id, kind, lat, lng, note, origin_device, reported_at)
-         VALUES ($1,$2,$3,$4,$5,$6, to_timestamp($7/1000.0))
-         ON CONFLICT (id) DO UPDATE SET
-           kind = EXCLUDED.kind, lat = EXCLUDED.lat, lng = EXCLUDED.lng,
-           note = EXCLUDED.note, origin_device = EXCLUDED.origin_device
-         RETURNING id, (xmax = 0) AS inserted`,
-        [
-          String(h.id),
-          h.kind,
-          h.lat,
-          h.lng,
-          String(h.note ?? ""),
-          String(h.origin ?? deviceId),
-          Number(h.ts) || Date.now(),
-        ],
-      );
-      if (r.rows[0]?.inserted) {
-        pushed++;
-        bus.emit("event", {
-          type: "hazard.new",
-          id: h.id,
-          kind: h.kind,
-          lat: h.lat,
-          lng: h.lng,
-          origin: h.origin ?? deviceId,
-        });
-      }
-    }
-
-    let removedCount = 0;
-    if (Array.isArray(removed) && removed.length > 0) {
-      const r = await pool.query(
-        `DELETE FROM sos_reports WHERE id = ANY($1::text[])`,
-        [removed.map(String)],
-      );
-      removedCount = r.rowCount ?? 0;
-      if (removedCount > 0) bus.emit("event", { type: "sos.removed" });
-    }
-
-    for (const c of checkins) {
-      if (!c?.deviceId) continue;
-      await pool.query(
-        `INSERT INTO checkins (device_id, name, lat, lng, checked_at)
-         VALUES ($1,$2,$3,$4, to_timestamp($5/1000.0))
-         ON CONFLICT (device_id) DO UPDATE SET
-           name = EXCLUDED.name, lat = EXCLUDED.lat, lng = EXCLUDED.lng, checked_at = EXCLUDED.checked_at`,
-        [
-          String(c.deviceId),
-          String(c.name ?? "anonymous"),
-          isFinite(c.lat) ? c.lat : 0,
-          isFinite(c.lng) ? c.lng : 0,
-          Number(c.ts) || Date.now(),
-        ],
-      );
-      bus.emit("event", { type: "checkin", name: c.name ?? "anonymous" });
-    }
-
-    await pool.query(`INSERT INTO sync_log (device_id, pushed, removed) VALUES ($1,$2,$3)`, [
-      String(deviceId),
-      pushed,
-      removedCount,
-    ]);
-    bus.emit("event", { type: "sync", deviceId, pushed, removed: removedCount });
-
-    res.json({ ok: true, pushed, removed: removedCount });
-  } catch (err: any) {
-    console.error("[sync]", err.message);
-    res.status(500).json({ error: "sync failed" });
-  }
-});
+  }),
+);
 
 /* ---------------- Reads ---------------- */
 
-api.get("/sos", async (req, res) => {
-  const { status, since, kind } = req.query;
-  const params: unknown[] = [];
-  const where: string[] = [];
-  if (status && STATUSES.includes(String(status))) {
-    params.push(status);
-    where.push(`status = $${params.length}`);
-  }
-  if (kind === "emergency" || kind === "help") {
-    params.push(kind);
-    where.push(`kind = $${params.length}`);
-  }
-  if (since) {
-    params.push(new Date(Number(since)));
-    where.push(`created_at >= $${params.length}`);
-  }
-  const sql = `SELECT * FROM sos_reports ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY created_at DESC LIMIT 500`;
-  const r = await pool.query(sql, params);
-  res.json(r.rows.map(rowToSos));
+const sosQuerySchema = z.object({
+  status: SosStatusV2Schema.optional(),
+  kind: RequestKindSchema.optional(),
+  since: z.coerce.number().int().nonnegative().optional(),
+  incident: z.string().max(64).optional(),
 });
 
-api.patch("/sos/:id/status", async (req, res) => {
-  const { status } = req.body ?? {};
-  if (!STATUSES.includes(status)) return res.status(400).json({ error: "bad status" });
-  const r = await pool.query(
-    `UPDATE sos_reports SET status=$1, updated_at=now() WHERE id=$2 RETURNING *`,
-    [status, req.params.id],
-  );
-  if (!r.rowCount) return res.status(404).json({ error: "not found" });
-  bus.emit("event", { type: "sos.status", id: req.params.id, status });
-  res.json(rowToSos(r.rows[0]));
-});
+/* Public to every mesh device (the mule pull), but the ICE medical card is
+ * purpose-restricted: only requests carrying a valid responder token see it. */
+api.get(
+  "/sos",
+  optionalAuth,
+  asyncHandler(async (req, res) => {
+    const query = sosQuerySchema.safeParse(req.query);
+    if (!query.success) return res.status(400).json({ error: "invalid query" });
+    const { status, kind, since, incident } = query.data;
 
-api.get("/hazards", async (_req, res) => {
-  const r = await pool.query(`SELECT * FROM hazard_reports ORDER BY reported_at DESC LIMIT 500`);
-  res.json(
-    r.rows.map((h: any) => ({
-      id: h.id,
-      kind: h.kind,
-      lat: Number(h.lat),
-      lng: Number(h.lng),
-      note: h.note,
-      origin: h.origin_device,
-      ts: new Date(h.reported_at).getTime(),
-    })),
+    const params: unknown[] = [];
+    const where: string[] = [];
+    if (status) {
+      params.push(status);
+      where.push(`status = $${params.length}`);
+    }
+    if (kind) {
+      params.push(kind);
+      where.push(`kind = $${params.length}`);
+    }
+    if (since !== undefined) {
+      params.push(new Date(since));
+      where.push(`created_at >= $${params.length}`);
+    }
+    if (incident) {
+      params.push(incident);
+      where.push(`incident_id = $${params.length}`);
+    }
+    const sql = `SELECT * FROM sos_reports ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY created_at DESC LIMIT 500`;
+    const r = await pool.query(sql, params);
+    // Sealed medical payloads require the dedicated ice.open permission —
+    // any responder role (including read-only viewer) is NOT sufficient.
+    const includeIce = req.responderRole ? can(req.responderRole, "ice.open") : false;
+    res.json(
+      r.rows.map((row: SosRow) => {
+        const record = rowToSos(row);
+        return includeIce ? record : { ...record, ice: null };
+      }),
+    );
+  }),
+);
+
+/** Portal-signed operational status event — the "acknowledged by responder"
+ * evidence clients display; never derived from optimistic local state. */
+async function emitServerStatusEvent(entityId: string, status: string, byResponder: string) {
+  const portal = await serverIdentity();
+  const seqRow = await pool.query(
+    `SELECT COALESCE(MAX(seq), -1) AS max_seq FROM event_log WHERE author_device='portal'`,
   );
-});
+  const seq = Number((seqRow.rows[0] as { max_seq: string | number }).max_seq) + 1;
+  const incRow = await pool.query(`SELECT incident_id FROM sos_reports WHERE id=$1`, [entityId]);
+  const incidentId =
+    (incRow.rows[0] as { incident_id: string | null } | undefined)?.incident_id ?? null;
+  const envelope = {
+    v: 1 as const,
+    eventId: `st-${randomUUID()}`,
+    entityId,
+    type: "status.changed" as const,
+    incidentId,
+    author: { deviceId: "portal", signingPublicKey: portal.signingPublicKeyB64 },
+    payload: { status, byResponder },
+    ts: Date.now(),
+    seq,
+    prevEventId: null,
+  };
+  const sig = await serverSignEvent(envelope);
+  await pool.query(
+    `INSERT INTO event_log (event_id, entity_id, type, incident_id, author_device, author_key, payload, sig, ts, seq, prev_event_id, verified, legacy)
+     VALUES ($1,$2,'status.changed',$3,'portal',$4,$5,$6,$7,$8,NULL,true,false)
+     ON CONFLICT DO NOTHING`,
+    [
+      envelope.eventId,
+      entityId,
+      incidentId,
+      portal.signingPublicKeyB64,
+      JSON.stringify(envelope.payload),
+      sig,
+      envelope.ts,
+      seq,
+    ],
+  );
+}
+
+api.patch(
+  "/sos/:id/status",
+  requirePermission("sos.triage"),
+  asyncHandler(async (req, res) => {
+    const body = z.object({ status: SosStatusV2Schema }).safeParse(req.body ?? {});
+    if (!body.success) return res.status(400).json({ error: "bad status" });
+    const r = await pool.query(
+      `UPDATE sos_reports SET status=$1, updated_at=now() WHERE id=$2 RETURNING *`,
+      [body.data.status, req.params.id],
+    );
+    if (!r.rowCount) return res.status(404).json({ error: "not found" });
+    // Evidence: every triage change produces a portal-signed status.changed
+    // event, so citizen devices display "acknowledged" from a verifiable
+    // receipt rather than an optimistic assumption.
+    try {
+      await emitServerStatusEvent(req.params.id, body.data.status, req.responderId ?? "");
+    } catch (err) {
+      log.warn("status event emission failed", {
+        entityId: req.params.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    bus.emit("event", { type: "sos.status", id: req.params.id, status: body.data.status });
+    void audit({
+      actorType: "responder",
+      actorId: req.responderId ?? "system",
+      action: "sos.status",
+      target: req.params.id,
+      meta: { status: body.data.status, role: req.responderRole },
+      requestId: reqId(req),
+    });
+    res.json(rowToSos(r.rows[0]));
+  }),
+);
+
+api.get(
+  "/hazards",
+  asyncHandler(async (_req, res) => {
+    const r = await pool.query(`SELECT * FROM hazard_reports ORDER BY reported_at DESC LIMIT 500`);
+    res.json(
+      r.rows.map((h: any) => ({
+        id: h.id,
+        kind: h.kind,
+        lat: Number(h.lat),
+        lng: Number(h.lng),
+        note: h.note,
+        origin: h.origin_device,
+        ts: new Date(h.reported_at).getTime(),
+      })),
+    );
+  }),
+);
 
 /* Shelter registry — responder-managed, propagated to every phone via sync. */
-api.get("/shelters", async (_req, res) => {
-  const r = await pool.query(`SELECT * FROM shelters ORDER BY created_at ASC LIMIT 200`);
-  res.json(
-    r.rows.map((s: any) => ({
-      id: s.id,
-      name: s.name,
-      capacity: s.capacity,
-      lat: Number(s.lat),
-      lng: Number(s.lng),
-      contact: s.contact,
-    })),
-  );
-});
+api.get(
+  "/shelters",
+  asyncHandler(async (_req, res) => {
+    const r = await pool.query(`SELECT * FROM shelters ORDER BY created_at ASC LIMIT 200`);
+    res.json(
+      r.rows.map((s: any) => ({
+        id: s.id,
+        name: s.name,
+        capacity: s.capacity,
+        lat: Number(s.lat),
+        lng: Number(s.lng),
+        contact: s.contact,
+      })),
+    );
+  }),
+);
 
-api.post("/shelters", async (req, res) => {
-  const { id, name, capacity, lat, lng, contact } = req.body ?? {};
-  if (!name || !isFinite(lat) || !isFinite(lng)) {
-    return res.status(400).json({ error: "name, lat and lng are required" });
-  }
-  const shelterId = id ? String(id) : `shelter-${Date.now()}-${Math.floor(Math.random() * 1e4)}`;
-  await pool.query(
-    `INSERT INTO shelters (id, name, capacity, lat, lng, contact)
+api.post(
+  "/shelters",
+  requirePermission("shelter.write"),
+  asyncHandler(async (req, res) => {
+    const body = ShelterInputSchema.safeParse(req.body ?? {});
+    if (!body.success) return res.status(400).json({ error: "invalid shelter" });
+    const { id, name, capacity, lat, lng, contact } = body.data;
+    const shelterId = id ?? `shelter-${Date.now()}-${Math.floor(Math.random() * 1e4)}`;
+    await pool.query(
+      `INSERT INTO shelters (id, name, capacity, lat, lng, contact)
      VALUES ($1,$2,$3,$4,$5,$6)
      ON CONFLICT (id) DO UPDATE SET
        name = EXCLUDED.name, capacity = EXCLUDED.capacity,
        lat = EXCLUDED.lat, lng = EXCLUDED.lng, contact = EXCLUDED.contact`,
-    [shelterId, String(name), Math.max(0, Math.floor(Number(capacity) || 0)), lat, lng, String(contact ?? "")],
-  );
-  bus.emit("event", { type: "shelter.new", name });
-  res.json({ ok: true, id: shelterId });
-});
+      [shelterId, name, capacity, lat, lng, contact],
+    );
+    bus.emit("event", { type: "shelter.new", name });
+    res.json({ ok: true, id: shelterId });
+  }),
+);
 
 /* DBSCAN clustering of open SOS reports — the heat-map primitive. */
-api.get("/cluster", async (req, res) => {
-  const eps = Math.min(Math.max(Number(req.query.eps) || 150, 30), 2000);
-  const minPts = Math.min(Math.max(Number(req.query.minPts) || 3, 1), 20);
-  const r = await pool.query(`SELECT id, lat, lng, severity FROM sos_reports WHERE status IN ('open','acknowledged','dispatched')`);
-  const points: Pt[] = r.rows.map((p: any) => ({
-    id: p.id,
-    lat: Number(p.lat),
-    lng: Number(p.lng),
-    severity: p.severity,
-  }));
-  res.json({ eps, minPts, total: points.length, clusters: dbscan(points, eps, minPts) });
+const clusterQuerySchema = z.object({
+  eps: z.coerce.number().optional(),
+  minPts: z.coerce.number().optional(),
 });
 
-api.get("/stats", async (_req, res) => {
-  const [sos, hazards, devices, lastSync, safe, shelterCount] = await Promise.all([
-    pool.query(`SELECT status, severity, kind, count(*)::int AS n FROM sos_reports GROUP BY status, severity, kind`),
-    pool.query(`SELECT count(*)::int AS n FROM hazard_reports`),
-    pool.query(`SELECT count(DISTINCT origin_device)::int AS n FROM sos_reports`),
-    pool.query(`SELECT max(received_at) AS t FROM sync_log`),
-    pool.query(`SELECT count(*)::int AS n FROM checkins`),
-    pool.query(`SELECT count(*)::int AS n FROM shelters`),
-  ]);
+api.get(
+  "/cluster",
+  requirePermission("cluster.read"),
+  asyncHandler(async (req, res) => {
+    const query = clusterQuerySchema.safeParse(req.query);
+    if (!query.success) return res.status(400).json({ error: "invalid query" });
+    const eps = Math.min(Math.max(query.data.eps ?? 150, 30), 2000);
+    const minPts = Math.min(Math.max(query.data.minPts ?? 3, 1), 20);
+    const r = await pool.query(
+      `SELECT id, lat, lng, severity FROM sos_reports WHERE status IN ('open','acknowledged','dispatched')`,
+    );
+    const points: Pt[] = r.rows.map((p: any) => ({
+      id: p.id,
+      lat: Number(p.lat),
+      lng: Number(p.lng),
+      severity: p.severity,
+    }));
+    res.json({ eps, minPts, total: points.length, clusters: dbscan(points, eps, minPts) });
+  }),
+);
 
-  const byStatus: Record<string, number> = {};
-  let open = 0;
-  let critical = 0;
-  let emergencies = 0;
-  let helpRequests = 0;
-  for (const row of sos.rows) {
-    byStatus[row.status] = (byStatus[row.status] ?? 0) + row.n;
-    if (["open", "acknowledged", "dispatched"].includes(row.status)) {
-      open += row.n;
-      if (row.kind === "help") helpRequests += row.n;
-      else emergencies += row.n;
+api.get(
+  "/stats",
+  requirePermission("stats.read"),
+  asyncHandler(async (_req, res) => {
+    const [sos, hazards, devices, lastSync, safe, shelterCount] = await Promise.all([
+      pool.query(
+        `SELECT status, severity, kind, count(*)::int AS n FROM sos_reports GROUP BY status, severity, kind`,
+      ),
+      pool.query(`SELECT count(*)::int AS n FROM hazard_reports`),
+      pool.query(`SELECT count(DISTINCT origin_device)::int AS n FROM sos_reports`),
+      pool.query(`SELECT max(received_at) AS t FROM sync_log`),
+      pool.query(`SELECT count(*)::int AS n FROM checkins`),
+      pool.query(`SELECT count(*)::int AS n FROM shelters`),
+    ]);
+
+    const byStatus: Record<string, number> = {};
+    let open = 0;
+    let critical = 0;
+    let emergencies = 0;
+    let helpRequests = 0;
+    for (const row of sos.rows) {
+      byStatus[row.status] = (byStatus[row.status] ?? 0) + row.n;
+      if (["open", "acknowledged", "dispatched"].includes(row.status)) {
+        open += row.n;
+        if (row.kind === "help") helpRequests += row.n;
+        else emergencies += row.n;
+      }
+      if (row.status === "open" && row.severity === "critical") critical += row.n;
     }
-    if (row.status === "open" && row.severity === "critical") critical += row.n;
-  }
 
-  res.json({
-    open,
-    critical,
-    emergencies,
-    helpRequests,
-    byStatus,
-    hazards: hazards.rows[0].n,
-    devices: devices.rows[0].n,
-    safe: safe.rows[0].n,
-    shelters: shelterCount.rows[0].n,
-    lastSync: lastSync.rows[0].t,
-  });
-});
+    res.json({
+      open,
+      critical,
+      emergencies,
+      helpRequests,
+      byStatus,
+      hazards: hazards.rows[0].n,
+      devices: devices.rows[0].n,
+      safe: safe.rows[0].n,
+      shelters: shelterCount.rows[0].n,
+      lastSync: lastSync.rows[0].t,
+    });
+  }),
+);

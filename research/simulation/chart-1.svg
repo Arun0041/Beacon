@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="380" viewBox="0 0 720 380" font-family="system-ui, sans-serif">
+<text x="70" y="40" font-size="14" font-weight="700" fill="#101828">SOS latency to server vs fleet size (plain scenario, mean of 3 seeds)</text>
+<g transform="translate(70, 16)"><rect width="12" height="12" rx="3" fill="#dc2626"/><text x="18" y="11" font-size="12" fill="#101828">full</text></g><g transform="translate(220, 16)"><rect width="12" height="12" rx="3" fill="#2563eb"/><text x="18" y="11" font-size="12" fill="#101828">adaptive</text></g>
+<text x="360" y="370" text-anchor="middle" font-size="11" fill="#475467">simulated devices</text>
+<text x="14" y="190" text-anchor="middle" font-size="11" fill="#475467" transform="rotate(-90 14 190)">avg latency (ms)</text>
+<line x1="70" y1="324.0" x2="700" y2="324.0" stroke="#e5e7eb"/>
+<text x="62" y="328.0" text-anchor="end" font-size="11" fill="#475467">0</text><line x1="70" y1="268.4" x2="700" y2="268.4" stroke="#e5e7eb"/>
+<text x="62" y="272.4" text-anchor="end" font-size="11" fill="#475467">184.4</text><line x1="70" y1="212.8" x2="700" y2="212.8" stroke="#e5e7eb"/>
+<text x="62" y="216.8" text-anchor="end" font-size="11" fill="#475467">368.7</text><line x1="70" y1="157.2" x2="700" y2="157.2" stroke="#e5e7eb"/>
+<text x="62" y="161.2" text-anchor="end" font-size="11" fill="#475467">553.1</text><line x1="70" y1="101.6" x2="700" y2="101.6" stroke="#e5e7eb"/>
+<text x="62" y="105.6" text-anchor="end" font-size="11" fill="#475467">737.4</text><line x1="70" y1="46.0" x2="700" y2="46.0" stroke="#e5e7eb"/>
+<text x="62" y="50.0" text-anchor="end" font-size="11" fill="#475467">921.8</text>
+<polyline fill="none" stroke="#dc2626" stroke-width="2.5" points="70.0,136.7 89.3,149.7 121.4,133.7 185.7,175.3 378.6,144.9 700.0,113.5"/><circle cx="70.0" cy="136.7" r="3.2" fill="#dc2626"/><circle cx="89.3" cy="149.7" r="3.2" fill="#dc2626"/><circle cx="121.4" cy="133.7" r="3.2" fill="#dc2626"/><circle cx="185.7" cy="175.3" r="3.2" fill="#dc2626"/><circle cx="378.6" cy="144.9" r="3.2" fill="#dc2626"/><circle cx="700.0" cy="113.5" r="3.2" fill="#dc2626"/><polyline fill="none" stroke="#2563eb" stroke-width="2.5" points="70.0,137.0 89.3,134.9 121.4,110.8 185.7,101.4 378.6,107.2 700.0,75.8"/><circle cx="70.0" cy="137.0" r="3.2" fill="#2563eb"/><circle cx="89.3" cy="134.9" r="3.2" fill="#2563eb"/><circle cx="121.4" cy="110.8" r="3.2" fill="#2563eb"/><circle cx="185.7" cy="101.4" r="3.2" fill="#2563eb"/><circle cx="378.6" cy="107.2" r="3.2" fill="#2563eb"/><circle cx="700.0" cy="75.8" r="3.2" fill="#2563eb"/>
+<text x="70.0" y="342" text-anchor="middle" font-size="11" fill="#475467">10</text><text x="89.3" y="342" text-anchor="middle" font-size="11" fill="#475467">25</text><text x="121.4" y="342" text-anchor="middle" font-size="11" fill="#475467">50</text><text x="185.7" y="342" text-anchor="middle" font-size="11" fill="#475467">100</text><text x="378.6" y="342" text-anchor="middle" font-size="11" fill="#475467">250</text><text x="700.0" y="342" text-anchor="middle" font-size="11" fill="#475467">500</text>
+</svg>

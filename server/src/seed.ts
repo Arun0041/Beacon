@@ -1,5 +1,15 @@
 import { pool } from "./db.js";
 import bcrypt from "bcryptjs";
+import { log } from "./logger.js";
+
+/* Demo data must never overwrite production records (kept clearly separated,
+ * rule 16). Production requires an explicit override. */
+if (process.env.NODE_ENV === "production" && process.env.BEACON_ALLOW_DEMO_SEED !== "1") {
+  log.error("refusing to seed demo data in production", {
+    hint: "set BEACON_ALLOW_DEMO_SEED=1 to override",
+  });
+  process.exit(1);
+}
 
 /** Seeded RNG so demo data is reproducible. */
 function mulberry32(seed: number) {
@@ -233,7 +243,10 @@ for (const [username, role] of [
   );
 }
 
-console.log(
-  `[seed] ${sosList.length} SOS, ${hazardList.length} hazards, ${shelters.length} shelters, 2 check-ins inserted`,
-);
+log.info("demo seed complete", {
+  sos: sosList.length,
+  hazards: hazardList.length,
+  shelters: shelters.length,
+  checkins: 2,
+});
 await pool.end();

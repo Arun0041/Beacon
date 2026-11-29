@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 import { animate, useMotionValue, useReducedMotion } from "motion/react";
 import { api, type ClusterInfo, type Stats } from "../../lib/api";
+import { canDo } from "../../lib/auth";
+import { openSealedIce } from "../../lib/responderKeys";
 import { useNet } from "../../lib/store";
+import { toast } from "../../lib/toast";
 import { CENTRE } from "../../lib/config";
 import { fmtTime } from "../../lib/geo";
 import { hazardMeta, severityColor } from "../../components/Badge";
@@ -10,6 +13,9 @@ import type { HazardRecord, Severity, SosRecord, ShelterRecord } from "../../lib
 
 const EPS_OPTIONS = [100, 150, 250];
 const SEV_KEYS: Severity[] = ["critical", "high", "medium", "low"];
+
+const esc = (s: string) =>
+  s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
 const severityDark: Record<Severity, string> = {
   critical: "#ef4444",
@@ -105,21 +111,21 @@ export default function Overview() {
         s.kind === "help"
           ? `<div class="mk mk-help" style="background: #f59e0b"></div>`
           : `<div class="mk ${s.severity === "critical" ? "mk-critical" : ""}" style="background: ${severityColor[s.severity]}"></div>`,
-      popup: `<b>${s.kind === "help" ? "Help" : "SOS"} · ${s.severity}</b><br/>${s.note ? s.note + "<br/>" : ""}${s.origin} · ${fmtTime(s.ts)}`,
+      popup: `<b>${s.kind === "help" ? "Help" : "SOS"} · ${esc(s.severity)}</b><br/>${s.note ? esc(s.note) + "<br/>" : ""}${esc(s.origin)} · ${fmtTime(s.ts)}`,
     })),
     ...hazards.map<MapMarker>((h) => ({
       id: h.id,
       lat: h.lat,
       lng: h.lng,
       html: `<div class="mk mk-help" style="background: ${hazardMeta[h.kind]?.color ?? "#9aa1ad"}"></div>`,
-      popup: `<b>${hazardMeta[h.kind]?.label ?? "Hazard"}</b><br/>${h.note ? h.note + "<br/>" : ""}${h.origin} · ${fmtTime(h.ts)}`,
+      popup: `<b>${esc(hazardMeta[h.kind]?.label ?? "Hazard")}</b><br/>${h.note ? esc(h.note) + "<br/>" : ""}${esc(h.origin)} · ${fmtTime(h.ts)}`,
     })),
     ...shelters.map<MapMarker>((sh) => ({
       id: sh.id,
       lat: sh.lat,
       lng: sh.lng,
       html: `<div class="mk-shelter">+</div>`,
-      popup: `<b>Shelter · ${sh.name}</b><br/>Capacity ${sh.capacity}<br/><span style="color:#9aa1ad">${sh.contact}</span>`,
+      popup: `<b>Shelter · ${esc(sh.name)}</b><br/>Capacity ${sh.capacity}<br/><span style="color:#9aa1ad">${esc(sh.contact)}</span>`,
     })),
   ];
 
@@ -137,12 +143,38 @@ export default function Overview() {
     .sort((a, b) => (a.severity === b.severity ? a.ts - b.ts : a.severity === "critical" ? -1 : 1))
     .slice(0, 20);
 
+  /** Open a report's sealed medical card locally (ice.open capability). */
+  const openIceFor = async (entityId: string) => {
+    try {
+      const res = await api.entityEvents(entityId);
+      const created = res.events.find((e) => e.type === "sos.created");
+      const card = await openSealedIce(created?.payload.iceSealed as never);
+      if (card) {
+        import("../../lib/toast").then(({ toast }) =>
+          toast(
+            "Medical card",
+            `Blood ${card.blood} · ${card.allergies || "no allergies"} · ${card.contact} ${card.phone}`,
+            "info",
+          ),
+        );
+      } else {
+        import("../../lib/toast").then(({ toast }) =>
+          toast("Sealed card", "No envelope opened with your responder key.", "error"),
+        );
+      }
+    } catch {
+      import("../../lib/toast").then(({ toast }) =>
+        toast("Unavailable", "Could not fetch sealed envelope.", "error"),
+      );
+    }
+  };
+
   async function ack(id: string) {
     try {
       await api.setStatus(id, "acknowledged");
       void refresh();
     } catch {
-      /* surfaced on next poll */
+      toast("Not acknowledged", "Could not reach the portal — try again.", "error");
     }
   }
 
@@ -155,7 +187,7 @@ export default function Overview() {
   return (
     <div className="flex h-full flex-col">
       {/* header row */}
-      <div className="flex min-h-[60px] flex-none flex-wrap items-center gap-x-4 gap-y-2 border-b border-dline px-6 py-3">
+      <div className="flex min-h-[60px] flex-none flex-wrap items-center gap-x-4 gap-y-2 border-b border-dline px-4 py-3 sm:px-6">
         <h1 className="text-[18px] font-semibold tracking-tight text-dink">Operations board</h1>
         <span
           className={`flex items-center gap-2 rounded-full border px-2.5 py-1 text-[11px] font-medium ${
@@ -186,7 +218,7 @@ export default function Overview() {
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-6">
         {/* KPI strip — type, not tiles */}
         <div className="flex flex-wrap items-end gap-x-8 gap-y-3">
           <Kpi
@@ -276,17 +308,23 @@ export default function Overview() {
                       <span className="num text-[11px] text-dink3">
                         {s.lat.toFixed(4)}, {s.lng.toFixed(4)}
                       </span>
-                      {s.ice && (
-                        <span className="rounded border border-dred/50 bg-dredbg px-1.5 py-0.5 text-[10px] font-medium text-dred">
-                          ICE
-                        </span>
+                      {canDo("ice.open") && (
+                        <button
+                          className="rounded border border-dred/50 bg-dredbg px-1.5 py-0.5 text-[10px] font-medium text-dred transition-colors hover:border-dred"
+                          title="Open sealed medical card locally"
+                          onClick={() => void openIceFor(s.id)}
+                        >
+                          ICE (sealed)
+                        </button>
                       )}
-                      <button
-                        className="ml-auto rounded-md border border-dline px-2 py-0.5 text-[11px] font-medium text-dink2 transition-colors hover:border-dink3 hover:text-dink"
-                        onClick={() => ack(s.id)}
-                      >
-                        Acknowledge
-                      </button>
+                      {canDo("sos.triage") && (
+                        <button
+                          className="ml-auto rounded-md border border-dline px-2 py-0.5 text-[11px] font-medium text-dink2 transition-colors hover:border-dink3 hover:text-dink"
+                          onClick={() => ack(s.id)}
+                        >
+                          Acknowledge
+                        </button>
+                      )}
                     </div>
                   </div>
                 ))

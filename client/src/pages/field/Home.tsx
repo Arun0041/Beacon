@@ -20,16 +20,21 @@ import { CENTRE } from "../../lib/config";
 import { fmtAgo } from "../../lib/geo";
 import { getLocation } from "../../lib/geo";
 import { toast } from "../../lib/toast";
+import { useT } from "../../lib/i18n";
 import {
   HELP_CATEGORIES,
   SOS_TAGS,
   SEVERITIES,
+  SOS_CATEGORIES,
+  ACCESSIBILITY_OPTIONS,
+  EMERGENCY_NUMBERS,
   type CheckinRecord,
   type HazardRecord,
   type Severity,
   type SosRecord,
 } from "../../lib/types";
 import { SevBadge, StatusBadge, hazardMeta } from "../../components/Badge";
+import { DELIVERY_LABELS } from "../../lib/types";
 import Sheet from "../../components/Sheet";
 
 const HOLD_MS = 1500;
@@ -51,7 +56,67 @@ type Draft = {
   note: string;
   gps: { lat: number; lng: number; acc?: number } | null;
   manual: { lat: number; lng: number } | null;
+  category: string;
+  affectedCount: number | null;
+  accessibility: string[];
+  preferredLanguage: string;
+  evidence: Array<{ id: string; mime: "image/jpeg" | "image/png" | "image/webp"; dataB64: string }>;
 };
+
+const LANGUAGES = ["", "en", "hi", "pa", "bn", "ta", "te", "mr", "ur"] as const;
+const LANGUAGE_LABELS: Record<string, string> = {
+  "": "Not set",
+  en: "English",
+  hi: "हिन्दी",
+  pa: "ਪੰਜਾਬੀ",
+  bn: "বাংলা",
+  ta: "தமிழ்",
+  te: "తెలుగు",
+  mr: "मराठी",
+  ur: "اردو",
+};
+
+/** Latest evidence array in the entity's signed event log — carried through
+ * amendments so editing details never zeroes the original evidence. */
+function existingEvidence(entityId: string): Draft["evidence"] {
+  let out: Draft["evidence"] = [];
+  for (const ev of mesh.events.values()) {
+    if (ev.entityId !== entityId) continue;
+    const p = ev.payload as { evidence?: Draft["evidence"] };
+    if (Array.isArray(p.evidence)) out = p.evidence;
+  }
+  return out;
+}
+
+/** Evidence-based delivery progress: Saved → Shared → Server → Responded.
+ * Each step lights up only from verified evidence (peer acks, portal-signed
+ * receipts, portal-signed status events) — never optimistic assumptions. */
+function DeliveryStrip({ eventId }: { eventId?: string }) {
+  const state = useNet((s) => (eventId ? s.delivery[eventId] : undefined)) ?? "saved_locally";
+  const steps = [
+    "saved_locally",
+    "shared_with_peers",
+    "received_by_server",
+    "acknowledged_by_responder",
+  ];
+  const idx = steps.indexOf(state);
+  return (
+    <div
+      className="mt-2.5 flex items-center gap-1"
+      aria-label={`Delivery: ${DELIVERY_LABELS[state]}`}
+    >
+      {steps.map((step, i) => (
+        <div key={step} className="flex flex-1 items-center gap-1">
+          <span
+            className={`h-1.5 flex-1 rounded-full ${i <= idx ? "bg-green" : "bg-line"}`}
+            title={DELIVERY_LABELS[step]}
+          />
+        </div>
+      ))}
+      <span className="ml-1 text-[10px] font-semibold text-ink3">{DELIVERY_LABELS[state]}</span>
+    </div>
+  );
+}
 
 export default function Home() {
   const me = useNet((s) => s.me);
@@ -66,6 +131,10 @@ export default function Home() {
   const [draft, setDraft] = useState<Draft | null>(null);
   const [helpCat, setHelpCat] = useState<string | null>(null);
   const [helpNote, setHelpNote] = useState("");
+  const [pinSheet, setPinSheet] = useState(false);
+  const [pinLat, setPinLat] = useState("");
+  const [pinLng, setPinLng] = useState("");
+  const t = useT();
 
   const holding = useRef(false);
   const startAt = useRef(0);
@@ -108,13 +177,16 @@ export default function Home() {
 
   async function fireEmergency() {
     const gps = await getLocation();
-    const rec = mesh.createSos({
+    const rec = await mesh.createSos({
       kind: "emergency",
       lat: gps?.lat ?? CENTRE[0],
       lng: gps?.lng ?? CENTRE[1],
       severity: "critical",
       tags: [],
       note: "",
+      category: "other",
+      gpsAccuracy: gps?.acc,
+      manualLocation: !gps,
     });
     setDraft({
       id: rec.id,
@@ -124,17 +196,26 @@ export default function Home() {
       note: "",
       gps,
       manual: null,
+      category: "other",
+      affectedCount: null,
+      accessibility: [],
+      preferredLanguage: "",
+      evidence: [],
     });
     setSosSheet(true);
     navigator.vibrate?.([90, 60, 90]);
-    toast("Emergency broadcast", "Your SOS is live on the mesh. Add details for responders.", "error");
+    toast(
+      "Emergency broadcast",
+      "Your SOS is live on the mesh. Add details for responders.",
+      "error",
+    );
   }
 
   async function submitHelp() {
     if (!helpCat) return;
     const gps = await getLocation(2500);
     const cat = HELP_CATEGORIES.find((c) => c.id === helpCat);
-    mesh.createSos({
+    await mesh.createSos({
       kind: "help",
       lat: gps?.lat ?? CENTRE[0],
       lng: gps?.lng ?? CENTRE[1],
@@ -150,21 +231,119 @@ export default function Home() {
 
   async function checkSafe() {
     const gps = await getLocation(2500);
-    mesh.createCheckin(gps?.lat ?? CENTRE[0], gps?.lng ?? CENTRE[1]);
+    await mesh.createCheckin(gps?.lat ?? CENTRE[0], gps?.lng ?? CENTRE[1]);
     navigator.vibrate?.(40);
     toast("Marked safe", "Responders and family can see your check-in.", "ok");
   }
 
-  function saveDraft() {
+  /* ---- honest manual pinning: a real GPS fix or typed coordinates ---- */
+
+  function openPinSheet() {
+    setPinLat("");
+    setPinLng("");
+    setPinSheet(true);
+  }
+
+  function useGpsFix() {
+    if (!("geolocation" in navigator)) {
+      toast(
+        "GPS unavailable",
+        "This device has no positioning — enter coordinates instead.",
+        "error",
+      );
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setDraft((d) =>
+          d ? { ...d, manual: { lat: pos.coords.latitude, lng: pos.coords.longitude } } : d,
+        );
+        setPinSheet(false);
+        toast("Pinned to your GPS fix", "The report carries these exact coordinates.", "ok");
+      },
+      () => {
+        toast(
+          "No GPS fix",
+          "Location is unavailable right now — enter coordinates instead.",
+          "error",
+        );
+      },
+      { enableHighAccuracy: true, timeout: 8000 },
+    );
+  }
+
+  function applyCoordinates() {
+    const lat = Number(pinLat);
+    const lng = Number(pinLng);
+    if (
+      pinLat.trim() === "" ||
+      pinLng.trim() === "" ||
+      !Number.isFinite(lat) ||
+      lat < -90 ||
+      lat > 90 ||
+      lng < -180 ||
+      lng > 180
+    ) {
+      return;
+    }
+    setDraft((d) => (d ? { ...d, manual: { lat, lng } } : d));
+    setPinSheet(false);
+  }
+
+  async function saveDraft() {
     if (!draft) return;
     const pos = draft.manual ?? draft.gps;
-    mesh.updateSos(draft.id, {
+    await mesh.amendSos(draft.id, {
       severity: draft.severity,
       tags: draft.tags,
       note: draft.note,
-      ...(pos ? { lat: pos.lat, lng: pos.lng } : {}),
+      category: draft.category,
+      affectedCount: draft.affectedCount ?? undefined,
+      accessibility: draft.accessibility,
+      preferredLanguage: draft.preferredLanguage,
+      evidence: draft.evidence,
+      ...(pos
+        ? {
+            lat: pos.lat,
+            lng: pos.lng,
+            gpsAccuracy: draft.gps?.acc,
+            manualLocation: Boolean(draft.manual),
+          }
+        : {}),
     });
     setSosSheet(false);
+    toast("Details updated", "Amendment signed and broadcast to the mesh.", "ok");
+  }
+
+  async function attachEvidence(file: File) {
+    if (!draft) return;
+    const okType = ["image/jpeg", "image/png", "image/webp"].includes(file.type);
+    if (!okType) {
+      toast("Unsupported file", "Attach a JPEG, PNG or WebP photo.", "error");
+      return;
+    }
+    if (file.size > 150_000) {
+      toast(
+        "Photo too large",
+        "Evidence photos must be under 150 KB — pick a smaller image.",
+        "error",
+      );
+      return;
+    }
+    const dataB64 = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result).split(",")[1] ?? "");
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    });
+    setDraft({
+      ...draft,
+      evidence: [
+        ...draft.evidence,
+        { id: `${Date.now()}`, mime: file.type as "image/jpeg", dataB64 },
+      ],
+    });
+    toast("Photo attached", "It will travel at rescue priority with your report.", "ok");
   }
 
   const feed: Array<{ ts: number; node: React.ReactNode }> = [
@@ -181,7 +360,9 @@ export default function Home() {
           {me ? `Hi, ${me.name}` : "Beacon"}
         </h1>
         <p className="mt-0.5 text-[13.5px] text-ink2">
-          {mine ? "Your request is active — stay where you are." : "Are you or someone nearby in danger?"}
+          {mine
+            ? "Your request is active — stay where you are."
+            : "Are you or someone nearby in danger?"}
         </p>
       </div>
 
@@ -196,16 +377,25 @@ export default function Home() {
           }`}
         >
           <div className="flex items-center justify-between">
-            <span className={`text-[13.5px] font-semibold ${mine.kind === "help" ? "text-amber" : "text-red"}`}>
+            <span
+              className={`text-[13.5px] font-semibold ${mine.kind === "help" ? "text-amber" : "text-red"}`}
+            >
               {mine.kind === "help" ? "Help request active" : "Emergency SOS active"}
             </span>
             <StatusBadge s={mine.status} />
           </div>
           {mine.note && <p className="mt-1.5 text-[13px] leading-snug text-ink2">{mine.note}</p>}
+          <DeliveryStrip eventId={(mine as unknown as { eventId?: string }).eventId} />
           <div className="mt-3 flex gap-2">
             <button
               className="btn btn-secondary btn-sm flex-1"
               onClick={() => {
+                const view = mine as unknown as {
+                  category?: string;
+                  affectedCount?: number;
+                  accessibility?: string[];
+                  preferredLanguage?: string;
+                };
                 setDraft({
                   id: mine.id,
                   kind: mine.kind,
@@ -214,6 +404,12 @@ export default function Home() {
                   note: mine.note,
                   gps: null,
                   manual: null,
+                  category: view.category ?? "other",
+                  affectedCount: view.affectedCount ?? null,
+                  accessibility: view.accessibility ?? [],
+                  preferredLanguage: view.preferredLanguage ?? "",
+                  // carry the original event's evidence so amending never zeroes it
+                  evidence: existingEvidence(mine.id),
                 });
                 setSosSheet(true);
               }}
@@ -222,8 +418,8 @@ export default function Home() {
             </button>
             <button
               className="btn btn-ghost-danger btn-sm flex-1"
-              onClick={() => {
-                mesh.cancelSos(mine.id);
+              onClick={async () => {
+                await mesh.cancelSos(mine.id);
                 mySos.clear();
                 toast("Request cancelled", "Removed from the mesh and sync queue.");
               }}
@@ -256,12 +452,30 @@ export default function Home() {
           {prog > 0 && <span className="sos-fill" style={{ transform: `scaleX(${prog})` }} />}
           <span className="relative flex items-center gap-2.5">
             <Siren size={20} />
-            {prog > 0 ? "Keep holding…" : "Hold for SOS"}
+            {prog > 0 ? t("sos.holding") : t("sos.hold")}
           </span>
         </button>
         <p className="mt-2.5 text-center text-[12px] text-ink3">
           Shares your location and medical ID with everyone nearby
         </p>
+        <div className="mt-3 rounded-xl border border-line bg-surface2 p-3">
+          <p className="text-[11.5px] font-semibold text-ink2">Regional emergency numbers</p>
+          <div className="mt-2 grid grid-cols-4 gap-1.5">
+            {EMERGENCY_NUMBERS.map((n) => (
+              <a
+                key={n.number}
+                href={`tel:${n.number}`}
+                className="flex flex-col items-center rounded-lg border border-line bg-surface px-1 py-1.5 text-center transition-colors hover:bg-surface2"
+              >
+                <span className="text-[12.5px] font-bold text-ink">{n.number}</span>
+                <span className="text-[9.5px] leading-tight text-ink3">{n.label}</span>
+              </a>
+            ))}
+          </div>
+          <p className="mt-1.5 text-[10.5px] leading-snug text-ink3">
+            Opens your phone dialer — Beacon does not place automatic calls to emergency services.
+          </p>
+        </div>
       </section>
 
       {/* HELP — non-urgent */}
@@ -302,7 +516,7 @@ export default function Home() {
           onClick={() => void checkSafe()}
         >
           <ShieldCheck size={16} />
-          I'm safe
+          {t("checkin.button")}
         </button>
         <Strobe />
       </div>
@@ -367,7 +581,9 @@ export default function Home() {
                       onClick={() =>
                         setDraft({
                           ...draft,
-                          tags: draft.tags.includes(t) ? draft.tags.filter((x) => x !== t) : [...draft.tags, t],
+                          tags: draft.tags.includes(t)
+                            ? draft.tags.filter((x) => x !== t)
+                            : [...draft.tags, t],
                         })
                       }
                     >
@@ -377,6 +593,95 @@ export default function Home() {
                 </div>
               </div>
             )}
+
+            {draft.kind === "emergency" && (
+              <div>
+                <div className="mb-2 text-[13px] font-medium text-ink2">Emergency category</div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {SOS_CATEGORIES.map((c) => (
+                    <button
+                      key={c.value}
+                      type="button"
+                      onClick={() => setDraft({ ...draft, category: c.value })}
+                      className={`rounded-lg border px-2 py-1.5 text-[11.5px] font-medium transition-colors ${
+                        draft.category === c.value
+                          ? "border-redline bg-redbg text-red"
+                          : "border-line bg-surface text-ink2"
+                      }`}
+                    >
+                      {c.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="mt-2 flex items-center gap-2">
+                  <label className="text-[12px] text-ink2" htmlFor="affected-count">
+                    People affected
+                  </label>
+                  <input
+                    id="affected-count"
+                    type="number"
+                    min={0}
+                    max={9999}
+                    value={draft.affectedCount ?? ""}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        affectedCount:
+                          e.target.value === ""
+                            ? null
+                            : Math.max(0, Math.floor(Number(e.target.value))),
+                      })
+                    }
+                    className="input w-24 py-1.5 text-[13px]"
+                    placeholder="e.g. 3"
+                  />
+                </div>
+              </div>
+            )}
+
+            <div>
+              <div className="mb-2 text-[13px] font-medium text-ink2">Accessibility needs</div>
+              <div className="flex flex-wrap gap-1.5">
+                {ACCESSIBILITY_OPTIONS.map((a) => (
+                  <button
+                    key={a}
+                    type="button"
+                    onClick={() =>
+                      setDraft({
+                        ...draft,
+                        accessibility: draft.accessibility.includes(a)
+                          ? draft.accessibility.filter((x) => x !== a)
+                          : [...draft.accessibility, a],
+                      })
+                    }
+                    className={`rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+                      draft.accessibility.includes(a)
+                        ? "border-blueline bg-bluebg text-blue"
+                        : "border-line bg-surface text-ink2"
+                    }`}
+                  >
+                    {a}
+                  </button>
+                ))}
+              </div>
+              <div className="mt-2 flex items-center gap-2">
+                <label className="text-[12px] text-ink2" htmlFor="pref-language">
+                  Preferred language
+                </label>
+                <select
+                  id="pref-language"
+                  className="input py-1.5 text-[13px]"
+                  value={draft.preferredLanguage}
+                  onChange={(e) => setDraft({ ...draft, preferredLanguage: e.target.value })}
+                >
+                  {LANGUAGES.map((l) => (
+                    <option key={l} value={l}>
+                      {LANGUAGE_LABELS[l]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
 
             <div>
               <div className="mb-2 text-[13px] font-medium text-ink2">Note for responders</div>
@@ -391,6 +696,33 @@ export default function Home() {
                 maxLength={280}
                 onChange={(e) => setDraft({ ...draft, note: e.target.value })}
               />
+            </div>
+
+            <div>
+              <div className="mb-2 text-[13px] font-medium text-ink2">
+                Evidence photos <span className="text-ink3">(optional, ≤150 KB, max 2)</span>
+              </div>
+              {draft.evidence.length > 0 && (
+                <div className="mb-2 flex flex-wrap gap-1.5">
+                  {draft.evidence.map((e) => (
+                    <span key={e.id} className="chip">
+                      {e.mime.split("/")[1]} · {Math.round((e.dataB64.length * 0.75) / 1024)} KB
+                    </span>
+                  ))}
+                </div>
+              )}
+              {draft.evidence.length < 2 && (
+                <input
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  className="input py-1.5 text-[12px]"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) void attachEvidence(file);
+                    e.target.value = "";
+                  }}
+                />
+              )}
             </div>
 
             <div>
@@ -414,22 +746,21 @@ export default function Home() {
                   <span className="num text-ink2">
                     GPS {draft.gps.lat.toFixed(5)}, {draft.gps.lng.toFixed(5)}
                   </span>
-                  {draft.gps.acc && <span className="num text-[12px] text-ink3">±{Math.round(draft.gps.acc)}m</span>}
+                  {draft.gps.acc && (
+                    <span className="num text-[12px] text-ink3">±{Math.round(draft.gps.acc)}m</span>
+                  )}
                   <button
                     className="ml-auto text-[12.5px] font-medium text-blue"
-                    onClick={() => setDraft({ ...draft, manual: { lat: CENTRE[0], lng: CENTRE[1] } })}
+                    onClick={openPinSheet}
                   >
-                    Pin manually
+                    Change pin…
                   </button>
                 </div>
               ) : (
                 <div className="flex items-center justify-between gap-2 text-[13px]">
                   <span className="text-amber">GPS unavailable on this device</span>
-                  <button
-                    className="font-medium text-blue"
-                    onClick={() => setDraft({ ...draft, manual: { lat: CENTRE[0], lng: CENTRE[1] } })}
-                  >
-                    Pin on map
+                  <button className="font-medium text-blue" onClick={openPinSheet}>
+                    Set location…
                   </button>
                 </div>
               )}
@@ -438,8 +769,8 @@ export default function Home() {
             <div className="flex gap-2.5">
               <button
                 className="btn btn-ghost-danger flex-1"
-                onClick={() => {
-                  mesh.cancelSos(draft.id);
+                onClick={async () => {
+                  await mesh.cancelSos(draft.id);
                   setSosSheet(false);
                   toast("Request cancelled", "Removed from the mesh.");
                 }}
@@ -464,31 +795,108 @@ export default function Home() {
         title="Request assistance"
         subtitle="Goes to volunteers and responders nearby, in order of urgency."
       >
-        {helpCat && (() => {
-          const cat = HELP_CATEGORIES.find((c) => c.id === helpCat);
-          const Icon = HELP_ICONS[helpCat];
-          return (
-            <div className="space-y-4">
-              <div className="flex items-center gap-3 rounded-xl border border-amberline bg-amberbg px-4 py-3">
-                <Icon size={20} className="text-amber" />
-                <span className="text-[14.5px] font-semibold text-ink">{cat?.label}</span>
+        {helpCat &&
+          (() => {
+            const cat = HELP_CATEGORIES.find((c) => c.id === helpCat);
+            const Icon = HELP_ICONS[helpCat];
+            return (
+              <div className="space-y-4">
+                <div className="flex items-center gap-3 rounded-xl border border-amberline bg-amberbg px-4 py-3">
+                  <Icon size={20} className="text-amber" />
+                  <span className="text-[14.5px] font-semibold text-ink">{cat?.label}</span>
+                </div>
+                <textarea
+                  className="input min-h-[76px] resize-none"
+                  placeholder="Anything responders should know? (optional)"
+                  value={helpNote}
+                  maxLength={200}
+                  onChange={(e) => setHelpNote(e.target.value)}
+                />
+                <button className="btn btn-primary w-full" onClick={() => void submitHelp()}>
+                  Send help request
+                </button>
+                <p className="text-center text-[12px] text-ink3">
+                  Shares your current location with the mesh
+                </p>
               </div>
-              <textarea
-                className="input min-h-[76px] resize-none"
-                placeholder="Anything responders should know? (optional)"
-                value={helpNote}
-                maxLength={200}
-                onChange={(e) => setHelpNote(e.target.value)}
+            );
+          })()}
+      </Sheet>
+
+      {/* manual pin sheet — a real GPS fix or typed coordinates, never a silent default */}
+      <Sheet
+        open={pinSheet}
+        onClose={() => setPinSheet(false)}
+        title="Set location"
+        subtitle="Pin exactly where you are — by GPS fix or typed coordinates. Nothing is guessed."
+      >
+        <div className="space-y-4">
+          <button className="btn btn-secondary w-full" onClick={useGpsFix}>
+            <MapPin size={15} />
+            Use GPS fix
+          </button>
+
+          <div className="relative text-center">
+            <span className="relative z-10 bg-surface px-2 text-[11px] font-medium uppercase tracking-wider text-ink3">
+              or enter coordinates
+            </span>
+            <span className="absolute inset-x-0 top-1/2 h-px bg-line" />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <label className="block">
+              <span className="mb-1.5 block text-[12.5px] font-medium text-ink2">
+                Latitude <span className="text-ink3">(−90…90)</span>
+              </span>
+              <input
+                className="input num"
+                type="number"
+                inputMode="decimal"
+                step="any"
+                min={-90}
+                max={90}
+                placeholder="31.2537"
+                value={pinLat}
+                onChange={(e) => setPinLat(e.target.value)}
               />
-              <button className="btn btn-primary w-full" onClick={() => void submitHelp()}>
-                Send help request
-              </button>
-              <p className="text-center text-[12px] text-ink3">
-                Shares your current location with the mesh
-              </p>
-            </div>
-          );
-        })()}
+            </label>
+            <label className="block">
+              <span className="mb-1.5 block text-[12.5px] font-medium text-ink2">
+                Longitude <span className="text-ink3">(−180…180)</span>
+              </span>
+              <input
+                className="input num"
+                type="number"
+                inputMode="decimal"
+                step="any"
+                min={-180}
+                max={180}
+                placeholder="75.7033"
+                value={pinLng}
+                onChange={(e) => setPinLng(e.target.value)}
+              />
+            </label>
+          </div>
+          <button
+            className="btn btn-primary w-full"
+            disabled={
+              pinLat.trim() === "" ||
+              pinLng.trim() === "" ||
+              Number(pinLat) < -90 ||
+              Number(pinLat) > 90 ||
+              Number(pinLng) < -180 ||
+              Number(pinLng) > 180 ||
+              !Number.isFinite(Number(pinLat)) ||
+              !Number.isFinite(Number(pinLng))
+            }
+            onClick={applyCoordinates}
+          >
+            Pin these coordinates
+          </button>
+          <p className="text-center text-[11.5px] leading-snug text-ink3">
+            Responders search where the pin says. A wrong pin sends help to the wrong place.
+          </p>
+        </div>
       </Sheet>
     </div>
   );
@@ -503,7 +911,11 @@ function FeedRow({ sos, hazard }: { sos?: SosRecord; hazard?: HazardRecord }) {
           className="flex h-8 w-8 flex-none items-center justify-center rounded-[10px]"
           style={{ background: isHelp ? "var(--color-amberbg)" : "var(--color-redbg)" }}
         >
-          {isHelp ? <HandHeart size={15} className="text-amber" /> : <Siren size={15} className="text-red" />}
+          {isHelp ? (
+            <HandHeart size={15} className="text-amber" />
+          ) : (
+            <Siren size={15} className="text-red" />
+          )}
         </span>
         <div className="min-w-0">
           <div className="truncate text-[13.5px] text-ink">

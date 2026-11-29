@@ -1,0 +1,20 @@
+{
+  "name": "@beacon/simulator",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Deterministic discrete-event mesh simulator for Beacon (development/research only — not production networking code).",
+  "scripts": {
+    "build": "esbuild src/cli.ts --bundle --platform=node --format=esm --outfile=dist/cli.js --log-level=warning",
+    "sim": "npm run build && node dist/cli.js",
+    "experiment": "npm run build && node dist/cli.js experiment",
+    "viz": "npm run build && node dist/cli.js viz",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@beacon/shared": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2"
+  }
+}

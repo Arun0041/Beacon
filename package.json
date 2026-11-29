@@ -1,13 +1,17 @@
 {
-  "name": "lifeline",
+  "name": "beacon",
   "version": "0.1.0",
   "private": true,
-  "description": "LifeLine — offline-first peer-to-peer mesh network for disaster response",
+  "description": "Beacon — offline-first peer-to-peer mesh network for disaster response",
+  "engines": {
+    "node": ">=20"
+  },
   "workspaces": [
     "server",
     "client",
     "packages/shared",
-    "packages/crypto"
+    "packages/crypto",
+    "packages/simulator"
   ],
   "scripts": {
     "dev": "concurrently -k -n server,client -c blue,magenta \"npm:dev -w server\" \"npm:dev -w client\"",
@@ -15,15 +19,22 @@
     "start": "npm run start -w server",
     "db:init": "npm run db:init -w server",
     "db:seed": "npm run seed -w server",
-    "typecheck": "npm run typecheck -w server && npm run typecheck -w client && npm run typecheck -w @beacon/shared",
+    "test": "npm run test --workspaces --if-present",
+    "typecheck": "npm run typecheck -w server && npm run typecheck -w client && npm run typecheck -w @beacon/shared && npm run typecheck -w @beacon/crypto",
     "lint": "eslint . --ext .ts,.tsx",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "prepare": "husky install",
-    "lint-staged": "lint-staged"
+    "prepare": "husky || true",
+    "lint-staged": "lint-staged",
+    "sim": "npm run sim -w @beacon/simulator",
+    "sim:experiment": "npm run experiment -w @beacon/simulator",
+    "sim:viz": "npm run viz -w @beacon/simulator",
+    "db:drill": "npm run db:drill -w server",
+    "bench": "npm run bench -w server"
   },
   "devDependencies": {
     "@eslint/js": "^9.17.0",
+    "@playwright/test": "^1.65.1",
     "@typescript-eslint/eslint-plugin": "^8.18.0",
     "@typescript-eslint/parser": "^8.18.0",
     "concurrently": "^9.1.0",
@@ -31,9 +42,11 @@
     "eslint-config-prettier": "^10.0.0",
     "globals": "^15.14.0",
     "husky": "^9.1.0",
+    "lightningcss": "^1.33.0",
     "lint-staged": "^15.0.0",
+    "playwright": "^1.65.1",
     "prettier": "^3.3.3",
-    "zod": "^3.23.8"
+    "tsx": "^4.19.2"
   },
   "allowScripts": {
     "esbuild@0.28.2": true,
@@ -44,7 +57,5 @@
       "prettier --write"
     ]
   },
-  "dependencies": {
-    "lightningcss": "^1.33.0"
-  }
+  "typecheck": "undefined && npm run typecheck -w @beacon/simulator"
 }

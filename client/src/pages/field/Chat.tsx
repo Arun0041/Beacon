@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Send } from "lucide-react";
-import { mesh } from "../../lib/net";
+import { blockedDevices } from "../../lib/community";
+import { displayName, mesh } from "../../lib/net";
+import { ensureIdentity } from "../../lib/identity";
 import { useNet } from "../../lib/store";
 import { fmtTime } from "../../lib/geo";
+import { useT } from "../../lib/i18n";
 import type { Channel } from "../../lib/types";
 
 const CHANNELS: { id: Channel; label: string; hint: string }[] = [
@@ -12,13 +15,28 @@ const CHANNELS: { id: Channel; label: string; hint: string }[] = [
 
 export default function Chat() {
   const messages = useNet((s) => s.messages);
-  const me = useNet((s) => s.me);
   const [ch, setCh] = useState<Channel>("general");
   const [text, setText] = useState("");
   const endRef = useRef<HTMLDivElement>(null);
+  const t = useT();
+  // Own messages are recognised by our signed-event author deviceId (the
+  // callsign is a display name, never an identity).
+  const [myDeviceId, setMyDeviceId] = useState<string | null>(null);
+  useEffect(() => {
+    let alive = true;
+    void ensureIdentity().then((id) => {
+      if (alive) setMyDeviceId(id.deviceId);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   const list = useMemo(
-    () => messages.filter((m) => m.ch === ch).sort((a, b) => a.ts - b.ts),
+    () =>
+      messages
+        .filter((m) => m.ch === ch && !blockedDevices().includes(m.from))
+        .sort((a, b) => a.ts - b.ts),
     [messages, ch],
   );
 
@@ -51,7 +69,9 @@ export default function Chat() {
         <span className="ml-auto self-center text-[11.5px] text-ink3">{list.length} messages</span>
       </div>
       <div className="border-b border-line bg-surface px-4 py-1">
-        <span className="text-[11.5px] text-ink3">{CHANNELS.find((c) => c.id === ch)?.hint} · no towers needed</span>
+        <span className="text-[11.5px] text-ink3">
+          {CHANNELS.find((c) => c.id === ch)?.hint} · no towers needed
+        </span>
       </div>
 
       {/* messages */}
@@ -62,11 +82,11 @@ export default function Chat() {
           </div>
         ) : (
           list.map((m) => {
-            const mine = m.from === (me?.name ?? "") && m.from !== "";
+            const mine = myDeviceId !== null && m.from === myDeviceId;
             return (
               <div key={m.id} className={`flex flex-col ${mine ? "items-end" : "items-start"}`}>
                 <div className="mb-1 text-[11px] text-ink3">
-                  {mine ? "You" : m.from} · {fmtTime(m.ts)}
+                  {mine ? "You" : displayName(m.from)} · {fmtTime(m.ts)}
                 </div>
                 <div
                   className={`max-w-[82%] rounded-2xl px-3.5 py-2 text-[14px] leading-relaxed ${
@@ -89,7 +109,7 @@ export default function Chat() {
         <div className="mx-auto flex max-w-[520px] gap-2">
           <input
             className="input flex-1 rounded-full"
-            placeholder={`Message ${ch === "general" ? "neighbours" : "rescue team"}…`}
+            placeholder={t("chat.placeholder")}
             value={text}
             maxLength={500}
             onChange={(e) => setText(e.target.value)}
@@ -104,7 +124,7 @@ export default function Chat() {
             className="btn btn-primary !rounded-full px-4"
             onClick={send}
             disabled={!text.trim()}
-            aria-label="Send"
+            aria-label={t("chat.send")}
           >
             <Send size={16} />
           </button>

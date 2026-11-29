@@ -1,5 +1,14 @@
 import { create } from "zustand";
-import type { ChatMessage, CheckinRecord, HazardRecord, PeerInfo, ShelterRecord, SosRecord } from "./types";
+import type {
+  ChatMessage,
+  CheckinRecord,
+  DeliveryState,
+  HazardRecord,
+  PeerInfo,
+  ShelterRecord,
+  SosRecord,
+} from "./types";
+import type { MeshHealth } from "./netTypes";
 
 export type Me = { id: string; name: string };
 
@@ -21,6 +30,34 @@ export type NetState = {
   liveTick: number;
   ticker: TickerItem[];
   shakeSos: boolean;
+  /* ---- phase 1: signed events, mesh health, delivery evidence ---- */
+  /** eventId → highest evidenced delivery state. */
+  delivery: Record<string, DeliveryState>;
+  meshHealth: MeshHealth;
+  serverProtocol: number | null;
+  /** Outbox depth pending server acknowledgement. */
+  outboxPending: number;
+  /** Outbox items past the retry ceiling (kept queued, surfaced as failed). */
+  outboxFailed: number;
+  /** Peer-observed gateway advertisement scores (deviceId → score). */
+  gatewayScores: Record<string, number>;
+  /* ---- phase 2 ---- */
+  /** Portal-verified official alerts, deduped by (alertId, version). */
+  officialAlerts: Array<{
+    alertId: string;
+    version: number;
+    kind: string;
+    title: string;
+    instructions: string;
+    severity: string;
+    urgency: string;
+    authority: string;
+    target: { lat: number; lng: number; radiusM: number };
+    publishedAt: number | null;
+    status: string;
+  }>;
+  dismissedAlertKeys: string[];
+  powerMode: import("@beacon/shared").PowerMode;
 };
 
 const meKey = "ll.me";
@@ -69,6 +106,14 @@ export function setShakeSos(on: boolean) {
   useNet.setState({ shakeSos: on });
 }
 
+/** Dismiss an official alert by (alertId, version) key — stored centrally so
+ * a dismissed alert stays dismissed for the whole session. */
+export function dismissAlert(key: string): void {
+  useNet.setState((s) =>
+    s.dismissedAlertKeys.includes(key) ? s : { dismissedAlertKeys: [...s.dismissedAlertKeys, key] },
+  );
+}
+
 export const useNet = create<NetState>()(() => ({
   me: loadMe(),
   conn: "connecting",
@@ -85,4 +130,22 @@ export const useNet = create<NetState>()(() => ({
   liveTick: 0,
   ticker: [],
   shakeSos: localStorage.getItem("beacon.shake") === "1",
+  delivery: {},
+  meshHealth: {
+    peerCount: 0,
+    mode: "isolated",
+    queues: [0, 0, 0, 0, 0, 0],
+    sent: 0,
+    received: 0,
+    dropped: 0,
+    duplicateDropped: 0,
+    rejectedEvents: 0,
+  },
+  serverProtocol: null,
+  outboxPending: 0,
+  outboxFailed: 0,
+  gatewayScores: {},
+  officialAlerts: [],
+  dismissedAlertKeys: [],
+  powerMode: "normal" as const,
 }));

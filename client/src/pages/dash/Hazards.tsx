@@ -25,7 +25,7 @@ export default function Hazards() {
   }, [refresh, liveTick]);
 
   return (
-    <div className="mx-auto max-w-[1360px] px-6 py-5">
+    <div className="mx-auto max-w-[1360px] px-4 py-5 sm:px-6">
       <div className="flex items-center gap-3">
         <h1 className="text-[18px] font-semibold tracking-tight text-dink">Hazards</h1>
         <span className="text-[12px] text-dink3">{rows.length} reported</span>

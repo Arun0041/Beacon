@@ -1,0 +1,59 @@
+# Multi-portal demonstration: two independent Beacon portals on separate
+# databases. Enrollment is mutual (admin API), then verified events sync
+# portal-to-portal. See docs/MULTI_PORTAL.md.
+#
+# Usage:
+#   docker compose -f docker-compose.multi.yml up -d
+#   # portal-1 → http://localhost:8787, portal-2 → http://localhost:8788
+#   # DBs: db1 (5433), db2 (5434)
+
+services:
+  db1:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: lifeline
+      POSTGRES_PASSWORD: lifeline
+      POSTGRES_DB: lifeline
+    ports:
+      - "5433:5432"
+
+  db2:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: lifeline
+      POSTGRES_PASSWORD: lifeline
+      POSTGRES_DB: lifeline
+    ports:
+      - "5434:5432"
+
+  portal-1:
+    image: node:20-alpine
+    working_dir: /app
+    command: sh -c "npm run build && node server/node_modules/tsx/dist/cli.mjs server/src/index.ts"
+    environment:
+      DATABASE_URL: postgres://lifeline:lifeline@db1:5432/lifeline
+      BEACON_PORTAL_ID: portal-1
+      BEACON_JWT_SECRET: multi-portal-demo-secret-1-change-me
+      PORT: "8787"
+    volumes:
+      - .:/app
+    ports:
+      - "8787:8787"
+    depends_on:
+      - db1
+
+  portal-2:
+    image: node:20-alpine
+    working_dir: /app
+    command: sh -c "npm run build && node server/node_modules/tsx/dist/cli.mjs server/src/index.ts"
+    environment:
+      DATABASE_URL: postgres://lifeline:lifeline@db2:5432/lifeline
+      BEACON_PORTAL_ID: portal-2
+      BEACON_JWT_SECRET: multi-portal-demo-secret-2-change-me
+      PORT: "8788"
+    volumes:
+      - .:/app
+    ports:
+      - "8788:8788"
+    depends_on:
+      - db2

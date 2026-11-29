@@ -1,15 +1,39 @@
 import { useCallback, useEffect, useState } from "react";
-import { MapPin, Plus } from "lucide-react";
+import { MapPin, Plus, Users } from "lucide-react";
 import { api } from "../../lib/api";
+import { canDo } from "../../lib/auth";
 import { useNet } from "../../lib/store";
 import { CENTRE } from "../../lib/config";
 import { fmtCoord } from "../../lib/geo";
 import { toast } from "../../lib/toast";
-import type { ShelterRecord } from "../../lib/types";
 
+type ShelterOpsRow = {
+  id: string;
+  name: string;
+  capacity: number;
+  occupancy: number;
+  available: number;
+  operationalStatus: string;
+  contact: string;
+  incidentId: string | null;
+  lat: number;
+  lng: number;
+  updatedAt: number | null;
+  stale: boolean;
+  capacityWarning: boolean;
+};
+
+const STATUS_STYLE: Record<string, string> = {
+  open: "border-dgreen/40 bg-dgreenbg text-dgreen",
+  full: "border-damber/40 bg-damber/10 text-damber",
+  closing: "border-damber/40 bg-damber/10 text-damber",
+  closed: "border-dred/40 bg-dredbg text-dred",
+};
+
+/** Shelter registry + operations: occupancy check-in/out, status, warnings. */
 export default function Shelters() {
   const liveTick = useNet((s) => s.liveTick);
-  const [rows, setRows] = useState<ShelterRecord[]>([]);
+  const [rows, setRows] = useState<ShelterOpsRow[]>([]);
   const [form, setForm] = useState({
     name: "",
     capacity: "",
@@ -18,10 +42,32 @@ export default function Shelters() {
     contact: "",
   });
   const [busy, setBusy] = useState(false);
+  const [txBusy, setTxBusy] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     try {
-      setRows(await api.shelters());
+      let opsRows: ShelterOpsRow[] = [];
+      try {
+        opsRows = (await api.shelterOps()) as ShelterOpsRow[];
+      } catch {
+        const plain = (await api.shelters()) as Array<Record<string, unknown>>;
+        opsRows = plain.map((s) => ({
+          id: String(s.id),
+          name: String(s.name),
+          capacity: Number(s.capacity),
+          occupancy: 0,
+          available: Number(s.capacity),
+          operationalStatus: "open",
+          contact: String(s.contact ?? ""),
+          incidentId: null,
+          lat: Number(s.lat),
+          lng: Number(s.lng),
+          updatedAt: null,
+          stale: true,
+          capacityWarning: false,
+        }));
+      }
+      setRows(opsRows);
       useNet.setState({ serverOnline: true });
     } catch {
       useNet.setState({ serverOnline: false });
@@ -46,7 +92,13 @@ export default function Shelters() {
         contact: form.contact.trim(),
       });
       toast("Shelter registered", "Reaches every phone at the next mule sync.", "ok");
-      setForm({ name: "", capacity: "", lat: String(CENTRE[0]), lng: String(CENTRE[1]), contact: "" });
+      setForm({
+        name: "",
+        capacity: "",
+        lat: String(CENTRE[0]),
+        lng: String(CENTRE[1]),
+        contact: "",
+      });
       void refresh();
     } catch {
       toast("Could not register shelter", "Check the fields and try again.", "error");
@@ -55,23 +107,55 @@ export default function Shelters() {
     }
   }
 
-  const totalCapacity = rows.reduce((n, r) => n + (r.capacity || 0), 0);
+  const occupancyEvent = async (
+    s: ShelterOpsRow,
+    kind: "check_in" | "check_out" | "status_change",
+    extra?: Record<string, unknown>,
+  ) => {
+    setTxBusy(s.id);
+    try {
+      const res = await api.shelterEvent(s.id, { kind, actor: getActorId(), ...extra });
+      if (res.capacityWarning && !res.clamped) {
+        toast(
+          "Capacity warning",
+          `${s.name} is at ≥90% occupancy (${res.occupancy}/${s.capacity}).`,
+          "info",
+        );
+      }
+      if (res.clamped) {
+        toast(
+          "Occupancy clamped",
+          "Requested count exceeded capacity bounds — value clamped.",
+          "error",
+        );
+      }
+      await refresh();
+    } catch {
+      toast("Not saved", "Save failed — check your connection and try again.", "error");
+    } finally {
+      setTxBusy(null);
+    }
+  };
+
+  const totalCapacity = rows.reduce((n, r) => n + r.capacity, 0);
+  const totalOccupancy = rows.reduce((n, r) => n + r.occupancy, 0);
 
   return (
-    <div className="mx-auto max-w-[1360px] px-6 py-5">
+    <div className="mx-auto max-w-[1360px] px-4 py-5 sm:px-6">
       <div className="flex items-center gap-3">
         <h1 className="text-[18px] font-semibold tracking-tight text-dink">Shelters</h1>
         <span className="text-[12px] text-dink3">
-          {rows.length} sites · {totalCapacity} places
+          {rows.length} sites · {totalOccupancy}/{totalCapacity} occupied
         </span>
       </div>
       <p className="mt-1 text-[13px] text-dink2">
-        Registered shelters propagate to every phone — victims see them on the offline map.
+        Registered shelters propagate to every phone. Occupancy is counted, never named.
       </p>
 
       <div className="mt-4 grid gap-4 xl:grid-cols-[1fr_340px]">
         <div className="overflow-hidden rounded-xl border border-dline bg-dpanel">
-          <div className="border-b border-dline px-4 py-2.5">
+          <div className="flex items-center gap-2 border-b border-dline px-4 py-2.5">
+            <Users size={14} className="text-dgreen" />
             <span className="text-[13px] font-medium text-dink">Registered sites</span>
           </div>
           <div className="divide-y divide-dline">
@@ -81,18 +165,82 @@ export default function Shelters() {
               </div>
             ) : (
               rows.map((s) => (
-                <div key={s.id} className="flex items-center gap-3 px-4 py-3">
-                  <span className="mk-shelter flex-none">+</span>
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-[13.5px] font-medium text-dink">{s.name}</div>
-                    <div className="num mt-0.5 text-[11px] text-dink3">
-                      {fmtCoord(s.lat)}, {fmtCoord(s.lng)}
-                      {s.contact ? ` · ${s.contact}` : ""}
+                <div key={s.id} className="px-4 py-3">
+                  <div className="flex items-center gap-3">
+                    <span className="mk-shelter flex-none">+</span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="truncate text-[13.5px] font-medium text-dink">
+                          {s.name}
+                        </span>
+                        <span
+                          className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold uppercase ${STATUS_STYLE[s.operationalStatus] ?? "border-dline text-dink2"}`}
+                        >
+                          {s.operationalStatus}
+                        </span>
+                        {s.capacityWarning && (
+                          <span className="rounded border border-damber/40 bg-damber/10 px-1.5 py-0.5 text-[10px] font-semibold text-damber">
+                            ≥90% full
+                          </span>
+                        )}
+                        {s.stale && (
+                          <span
+                            className="text-[10px] text-dink3"
+                            title="No occupancy update in 30 minutes"
+                          >
+                            stale data
+                          </span>
+                        )}
+                      </div>
+                      <div className="num mt-0.5 text-[11px] text-dink3">
+                        {fmtCoord(s.lat)}, {fmtCoord(s.lng)}
+                        {s.contact ? ` · ${s.contact}` : ""}
+                      </div>
                     </div>
+                    <span className="num flex-none text-[13px] font-medium text-dink">
+                      {s.occupancy}/{s.capacity}{" "}
+                      <span className="text-[11px] font-normal text-dink3">occupied</span>
+                    </span>
                   </div>
-                  <span className="num flex-none text-[13px] font-medium text-dink">
-                    {s.capacity} <span className="text-[11px] font-normal text-dink3">places</span>
-                  </span>
+                  {canDo("shelter.write") && (
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      <button
+                        className="rounded-lg border border-dline bg-dpanel2 px-2.5 py-1 text-[11.5px] font-medium text-dgreen disabled:opacity-50"
+                        disabled={txBusy === s.id || s.occupancy >= s.capacity}
+                        onClick={() => void occupancyEvent(s, "check_in")}
+                      >
+                        Check-in +1
+                      </button>
+                      <button
+                        className="rounded-lg border border-dline bg-dpanel2 px-2.5 py-1 text-[11.5px] font-medium text-dink disabled:opacity-50"
+                        disabled={txBusy === s.id || s.occupancy <= 0}
+                        onClick={() => void occupancyEvent(s, "check_out")}
+                      >
+                        Check-out −1
+                      </button>
+                      {s.operationalStatus !== "closed" ? (
+                        <button
+                          className="rounded-lg border border-dline bg-dpanel2 px-2.5 py-1 text-[11.5px] font-medium text-dred disabled:opacity-50"
+                          disabled={txBusy === s.id}
+                          onClick={() =>
+                            void occupancyEvent(s, "status_change", { operationalStatus: "closed" })
+                          }
+                        >
+                          Close shelter
+                        </button>
+                      ) : (
+                        <button
+                          className="rounded-lg border border-dline bg-dpanel2 px-2.5 py-1 text-[11.5px] font-medium text-dgreen disabled:opacity-50"
+                          disabled={txBusy === s.id}
+                          onClick={() =>
+                            void occupancyEvent(s, "status_change", { operationalStatus: "open" })
+                          }
+                        >
+                          Reopen
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               ))
             )}
@@ -123,7 +271,9 @@ export default function Shelters() {
                   placeholder="200"
                   inputMode="numeric"
                   value={form.capacity}
-                  onChange={(e) => setForm({ ...form, capacity: e.target.value.replace(/\D/g, "") })}
+                  onChange={(e) =>
+                    setForm({ ...form, capacity: e.target.value.replace(/\D/g, "") })
+                  }
                 />
               </label>
               <label className="block">
@@ -157,7 +307,7 @@ export default function Shelters() {
             </div>
             <button
               className="flex w-full items-center justify-center gap-2 rounded-lg border border-dgreen/50 bg-dgreenbg px-3 py-2 text-[12.5px] font-semibold text-dgreen transition-colors hover:brightness-125"
-              disabled={busy || !form.name.trim()}
+              disabled={busy || !form.name.trim() || !canDo("shelter.write")}
               onClick={() => void add()}
             >
               <MapPin size={13} />
@@ -171,4 +321,9 @@ export default function Shelters() {
       </div>
     </div>
   );
+}
+
+function getActorId(): string {
+  // occupancy events attribute to the signed-in device id (never citizen names)
+  return localStorage.getItem("ll.device") ?? "responder";
 }

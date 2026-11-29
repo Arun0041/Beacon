@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="index" />
+    <title>Beacon — Public disaster information</title>
+    <style>
+      /* Zero-JS-framework public page: ultra-light, cacheable, offline-readable.
+         Data comes from /api/public (verified + aggregate data only). */
+      body { font-family: system-ui, sans-serif; margin: 0; background: #f7f8fa; color: #101828; }
+      main { max-width: 680px; margin: 0 auto; padding: 16px; }
+      h1 { font-size: 1.2rem; border-bottom: 2px solid #dc2626; padding-bottom: 8px; }
+      h2 { font-size: 1rem; margin-top: 1.5rem; }
+      .card { background: #fff; border: 1px solid #e6e8ec; border-radius: 12px; padding: 12px; margin: 8px 0; }
+      .sev { font-weight: 700; text-transform: uppercase; font-size: 0.72rem; letter-spacing: 0.05em; }
+      .sev.extreme { color: #dc2626; } .sev.severe { color: #d97706; }
+      .sev.moderate { color: #2563eb; } .sev.minor { color: #475467; }
+      .muted { color: #475467; font-size: 0.82rem; }
+      .warn { background: #fef2f2; border-color: #fecaca; }
+      footer { margin-top: 2rem; font-size: 0.75rem; color: #98a2b3; }
+      img { max-width: 100%; }
+    </style>
+  </head>
+  <body>
+    <main id="content">
+      <h1>Beacon — Public disaster information</h1>
+      <p class="muted">Verified and aggregate information only. Individual locations, medical data and personal details are never published.</p>
+      <div id="alerts"><p class="muted">Loading official alerts…</p></div>
+      <div id="incidents"><p class="muted">Loading incidents…</p></div>
+      <div id="shelters"><p class="muted">Loading shelters…</p></div>
+      <div id="zones"><p class="muted">Loading danger zones…</p></div>
+      <div id="closures"><p class="muted">Loading road closures…</p></div>
+      <div id="contacts"><p class="muted">Loading emergency contacts…</p></div>
+      <div id="relief"><p class="muted">Loading relief info…</p></div>
+      <footer>
+        Source: Beacon portal verified registry. Updated every 2 minutes.
+        Offline: the last snapshot is cached by the browser.
+      </footer>
+    </main>
+    <script>
+      (function () {
+        // offline cache: keep the last good snapshot in localStorage
+        var KEY = "beacon-public-snapshot";
+        fetch("/api/public")
+          .then(function (r) { return r.json(); })
+          .then(function (d) {
+            try { localStorage.setItem(KEY, JSON.stringify(d)); } catch (e) {}
+            render(d);
+          })
+          .catch(function () {
+            var cached = null;
+            try { cached = JSON.parse(localStorage.getItem(KEY)); } catch (e) {}
+            if (cached) {
+              var el = document.createElement("p");
+              el.className = "muted";
+              el.textContent = "Showing the last cached snapshot (offline).";
+              document.getElementById("content").insertBefore(el, document.getElementById("alerts"));
+              render(cached);
+            } else {
+              document.getElementById("alerts").innerHTML = '<p class="muted">Offline and no cached snapshot available.</p>';
+            }
+          });
+
+        function render(d) {
+          var alerts = document.getElementById("alerts");
+          if (d.alerts.length) {
+            alerts.innerHTML = "<h2>Official alerts</h2>" + d.alerts.map(function (a) {
+              return '<div class="card ' + (a.severity === "extreme" ? "warn" : "") + '"><span class="sev ' + a.severity + '">' + esc(a.severity) + "</span> <strong>" + esc(a.title) + "</strong>" + (a.instructions ? "<p>" + esc(a.instructions) + "</p>" : "") + '<span class="muted">' + esc(a.authority) + " · v" + a.version + "</span></div>";
+            }).join("");
+          } else { alerts.innerHTML = "<h2>Official alerts</h2><p class='muted'>No active alerts.</p>"; }
+
+          document.getElementById("incidents").innerHTML = "<h2>Active incidents</h2>" + (d.activeIncidents.length
+            ? d.activeIncidents.map(function (i) { return '<div class="card"><strong>' + esc(i.name) + "</strong> <span class='sev " + i.severity + "'>" + esc(i.severity) + "</span> <span class='muted'>" + esc(i.type) + " · " + esc(i.status) + (i.region ? " · " + esc(i.region) : "") + "</span></div>"; }).join("")
+            : "<p class='muted'>No active incidents.</p>");
+
+          document.getElementById("shelters").innerHTML = "<h2>Shelters</h2>" + (d.shelters.length
+            ? d.shelters.map(function (s) { return '<div class="card"><strong>' + esc(s.name) + "</strong><br><span class='muted'>" + s.occupancy + "/" + s.capacity + " occupied · " + esc(s.operationalStatus) + (s.contact ? " · " + esc(s.contact) : "") + "</span></div>"; }).join("")
+            : "<p class='muted'>No shelter data.</p>");
+
+          document.getElementById("zones").innerHTML = "<h2>Danger zones</h2>" + (d.dangerZones.length
+            ? d.dangerZones.map(function (z) { return '<div class="card warn"><strong>' + esc(z.name) + "</strong> <span class='muted'>" + esc(z.authority) + "</span></div>"; }).join("")
+            : "<p class='muted'>No official danger zones.</p>");
+
+          document.getElementById("closures").innerHTML = "<h2>Verified road closures</h2>" + (d.roadClosures.length
+            ? "<p>" + d.roadClosures.length + " verified closure(s) active. See the app map for locations.</p>"
+            : "<p class='muted'>No verified road closures.</p>");
+
+          document.getElementById("contacts").innerHTML = "<h2>Emergency contacts</h2>" + (d.emergencyContacts.length
+            ? d.emergencyContacts.map(function (c) { return '<div class="card"><strong>' + esc(c.name) + "</strong> <span class='muted'>" + esc(c.kind) + "</span>" + (c.contact ? "<br><span class='muted'>" + esc(c.contact) + "</span>" : "") + "</div>"; }).join("")
+            : "<p class='muted'>No contacts registered.</p>");
+
+          document.getElementById("relief").innerHTML = "<h2>Relief needs</h2>" + (d.reliefByCategory.length
+            ? d.reliefByCategory.map(function (r) { return "<div class='card'><strong>" + esc(r.category) + "</strong>: " + r.requested + " requested</div>"; }).join("")
+            : "<p class='muted'>No relief requests pending.</p>");
+        }
+        function esc(s) {
+          return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+        }
+      })();
+    </script>
+  </body>
+</html>

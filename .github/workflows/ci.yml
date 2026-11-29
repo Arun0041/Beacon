@@ -8,6 +8,23 @@ on:
 jobs:
   checks:
     runs-on: ubuntu-latest
+    services:
+      db:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: lifeline
+          POSTGRES_PASSWORD: lifeline
+          POSTGRES_DB: beacon_test
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U lifeline -d beacon_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      BEACON_TEST_DATABASE_URL: postgres://lifeline:lifeline@localhost:5433/beacon_test
+      DATABASE_URL: postgres://lifeline:lifeline@localhost:5433/beacon_test
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -19,7 +36,7 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm install
+        run: npm ci
 
       - name: Lint
         run: npm run lint
@@ -27,5 +44,17 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Test (unit + database integration)
+        run: npm test
+
+      - name: Format check
+        run: npm run format:check
+
+      - name: Simulator determinism suite
+        run: npm run test -w @beacon/simulator
+
       - name: Build client
         run: npm run build
+
+      - name: Dependency vulnerability audit (high+ only, non-blocking report)
+        run: npm audit --audit-level=high || echo "::warning::npm audit reported vulnerabilities — review required before release"

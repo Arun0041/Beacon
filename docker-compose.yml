@@ -4,10 +4,12 @@ services:
     container_name: lifeline-db
     environment:
       POSTGRES_USER: lifeline
-      POSTGRES_PASSWORD: lifeline
+      POSTGRES_PASSWORD: ${BEACON_DB_PASSWORD:-lifeline}
       POSTGRES_DB: lifeline
     ports:
-      # 5433 on the host to avoid clashing with a locally installed Postgres
+      # 5433 on the host to avoid clashing with a locally installed Postgres.
+      # PRODUCTION: do not publish the database port on a public host — keep
+      # the db service network-internal and connect by service name.
       - "5433:5432"
     volumes:
       - lifeline-pgdata:/var/lib/postgresql/data
@@ -16,6 +18,43 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+    restart: unless-stopped
+
+  portal:
+    build: .
+    container_name: beacon-portal
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://lifeline:${BEACON_DB_PASSWORD:-lifeline}@db:5432/lifeline
+      PORT: 8787
+      NODE_ENV: production
+      # Secret file support avoids leaking the JWT secret via env/inspect
+      BEACON_JWT_SECRET_FILE: /run/secrets/beacon_jwt_secret
+      # Set BEACON_TRUST_PROXY=1 only behind a TLS reverse proxy
+      BEACON_TRUST_PROXY: ${BEACON_TRUST_PROXY:-0}
+    ports:
+      - "8787:8787"
+    secrets:
+      - beacon_jwt_secret
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:8787/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
 
 volumes:
   lifeline-pgdata:
+
+secrets:
+  beacon_jwt_secret:
+    file: ./secrets/beacon_jwt_secret.txt

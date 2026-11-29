@@ -1,39 +1,36 @@
 import express from "express";
-import cors from "cors";
 import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
 import { fileURLToPath } from "node:url";
 import { config } from "./config.js";
 import { pool } from "./db.js";
-import { api } from "./routes/api.js";
-import { meshWss, liveWss } from "./ws.js";
-import { auth } from "./routes/auth.js";
+import { meshWss, liveWss, stopHeartbeat } from "./ws.js";
+import { runMigrations } from "./migrate.js";
+import { buildApp, errorHandler } from "./app.js";
+import { primePortalKey } from "./routes/sync.js";
+import { log } from "./logger.js";
 
-const app = express();
-app.use(cors());
-app.use(express.json({ limit: "2mb" }));
-
-app.use("/api", api);
-app.use("/api/auth", auth);
+const app = buildApp();
 
 /* Serve the built client — one Node process acts as the "portal":
  * API + WebSocket signalling + static app, reachable at http://<lan-ip>:8787 */
 const here = path.dirname(fileURLToPath(import.meta.url));
-const candidates = [path.resolve(here, "../../client/dist"), path.resolve(here, "../client/dist")];
-const publicDir = candidates.find((p) => fs.existsSync(path.join(p, "index.html")));
-if (publicDir) {
+const publicDir = path.resolve(here, "../../client/dist");
+if (fs.existsSync(path.join(publicDir, "index.html"))) {
   app.use(express.static(publicDir));
   app.get(/^\/(?!api|ws).*/, (_req, res) => {
     res.sendFile(path.join(publicDir, "index.html"));
   });
 } else {
   app.get("/", (_req, res) =>
-    res
-      .status(200)
-      .send("LifeLine API running. Build the client (npm run build) to serve the app."),
+    res.status(200).send("Beacon API running. Build the client (npm run build) to serve the app."),
   );
 }
+
+/* Central handler: route rejections, body-parser failures, anything thrown.
+ * Registered after the static/SPA handlers so it covers them too. */
+app.use(errorHandler);
 
 const server = http.createServer(app);
 server.on("upgrade", (req, socket, head) => {
@@ -46,14 +43,48 @@ server.on("upgrade", (req, socket, head) => {
 });
 
 async function main() {
+  // Versioned migrations run before the port opens; restarts are idempotent.
+  const applied = await runMigrations();
+  if (applied.length === 0) log.info("migrations up to date");
+  // Retention: sync_log is the only ever-growing table; prune at boot.
+  const pruned = await pool.query(
+    `DELETE FROM sync_log WHERE received_at < now() - ($1 || ' days')::interval`,
+    [String(config.syncLogRetentionDays)],
+  );
+  if ((pruned.rowCount ?? 0) > 0) log.info("pruned sync_log", { rows: pruned.rowCount });
+  await primePortalKey();
   await pool.query("SELECT 1");
   server.listen(config.port, () => {
-    console.log(`[lifeline] listening on http://0.0.0.0:${config.port}`);
+    log.info("portal listening", { port: config.port, production: config.isProd });
   });
 }
 
-main().catch((err) => {
-  console.error("[lifeline] failed to start:", err.message);
-  console.error("Is Postgres running? Try: docker compose up -d db");
+/* Graceful shutdown: stop accepting connections, close HTTP + WebSocket
+ * servers, then drain the pool. Keeps in-flight emergency syncs intact. */
+async function shutdown(signal: string) {
+  log.info("shutting down", { signal });
+  const force = setTimeout(() => process.exit(1), 10_000);
+  try {
+    stopHeartbeat();
+    server.close(() => log.info("http server closed"));
+    meshWss.close();
+    liveWss.close();
+    await pool.end();
+    clearTimeout(force);
+    process.exit(0);
+  } catch (err) {
+    log.error("shutdown failed", { error: err instanceof Error ? err.message : String(err) });
+    clearTimeout(force);
+    process.exit(1);
+  }
+}
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+process.on("SIGINT", () => void shutdown("SIGINT"));
+
+main().catch((err: Error) => {
+  log.error("failed to start", {
+    error: err.message,
+    hint: "Is Postgres running? docker compose up -d db",
+  });
   process.exit(1);
 });
