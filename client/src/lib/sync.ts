@@ -2,7 +2,7 @@ import { SERVER_ONLY_EVENT_TYPES, SyncV2PushSchema, type DeliveryState } from "@
 import type { StoredEvent } from "./events";
 import { seedFromBase64, verifyEvent } from "@beacon/crypto";
 import { api } from "./api";
-import { mesh, noteSyncSuccess } from "./net";
+import { mesh, noteSyncSuccess, registerSyncTrigger } from "./net";
 import {
   gatewayScore as gatewayScorePolicy,
   shouldPushNow as shouldPushNowPolicy,
@@ -12,6 +12,7 @@ import { getServerKey, setServerKey } from "./events";
 import {
   getCursor,
   markAttempted,
+  markFailed,
   markReceived,
   partitionRetry,
   pendingBatch,
@@ -40,15 +41,28 @@ import {
 
 const INTERVAL = 15000;
 let busy = false;
+let pendingTrigger = false;
 let mySyncSuccess = 0;
 
+export function triggerSync(): void {
+  if (busy) {
+    pendingTrigger = true;
+    return;
+  }
+  void tick();
+}
+
 export function startSync() {
+  registerSyncTrigger(triggerSync);
   void tick();
   setInterval(() => void tick(), INTERVAL);
 }
 
 async function tick(): Promise<void> {
-  if (busy) return;
+  if (busy) {
+    pendingTrigger = true;
+    return;
+  }
   busy = true;
   try {
     const health = await api.health();
@@ -71,6 +85,10 @@ async function tick(): Promise<void> {
     useNet.setState({ serverOnline: false });
   } finally {
     busy = false;
+    if (pendingTrigger) {
+      pendingTrigger = false;
+      void tick();
+    }
   }
 }
 
@@ -167,6 +185,18 @@ async function pushOutbox(): Promise<void> {
       await markReceived(acceptedIds);
       for (const id of acceptedIds) raiseDelivery(id, "received_by_server");
     }
+    if (result.rejected?.length > 0) {
+      const permanentReasons = [
+        "bad signature",
+        "malformed",
+        "author identity mismatch",
+        "sequence replay",
+      ];
+      const permIds = result.rejected
+        .filter((r) => permanentReasons.some((p) => r.reason.includes(p)))
+        .map((r) => r.eventId);
+      if (permIds.length > 0) await markFailed(permIds);
+    }
     mySyncSuccess += 1;
     noteSyncSuccess();
     recordSyncSuccess();
@@ -176,19 +206,26 @@ async function pushOutbox(): Promise<void> {
 }
 
 /**
- * Gateway election — non-mandatory by design. Push when: no peer has proven
- * a better gateway score, or when any queued event is P0 (critical bypass).
+ * Gateway election — non-mandatory by design. Push when: isolated from peers,
+ * no peer has proven a better gateway score, or when any queued event is P0
+ * (critical bypass) or real-time chat.
  */
 function shouldPushNow(pending: Array<{ event: { type?: string } }>): boolean {
-  const hasCritical = pending.some((p) => {
-    const type = p.event.type;
-    return type === "sos.created" || type === "sos.amended" || type === "sos.cancelled";
-  });
   const state = useNet.getState();
+  if (state.meshHealth.peerCount === 0) return true;
+  const hasCriticalOrChat = pending.some((p) => {
+    const type = p.event.type;
+    return (
+      type === "sos.created" ||
+      type === "sos.amended" ||
+      type === "sos.cancelled" ||
+      type === "chat.message"
+    );
+  });
   const myScore = gatewayScorePolicy(mySyncSuccess, state.outboxPending, state.battery);
   const bestPeer = Object.values(state.gatewayScores).reduce((max, v) => Math.max(max, v), -1);
   // Policy in meshLogic.ts: critical bypass + best-known-gateway election.
-  return shouldPushNowPolicy(myScore, bestPeer, hasCritical);
+  return shouldPushNowPolicy(myScore, bestPeer, hasCriticalOrChat);
 }
 
 /* ---------------- legacy portal fallback ---------------- */

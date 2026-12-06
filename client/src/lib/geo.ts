@@ -1,3 +1,6 @@
+import { Capacitor } from "@capacitor/core";
+import { Geolocation } from "@capacitor/geolocation";
+
 export function fmtCoord(n: number): string {
   return n.toFixed(5);
 }
@@ -28,8 +31,26 @@ export function haversineM(a: [number, number], b: [number, number]): number {
   return 2 * R * Math.asin(Math.sqrt(x));
 }
 
-/** One-shot GPS read with graceful failure. */
-export function getLocation(timeout = 4000): Promise<{ lat: number; lng: number; acc?: number } | null> {
+/** One-shot GPS read with graceful failure (Capacitor native + web fallback). */
+export async function getLocation(
+  timeout = 4000,
+): Promise<{ lat: number; lng: number; acc?: number } | null> {
+  if (Capacitor.isNativePlatform()) {
+    try {
+      const pos = await Geolocation.getCurrentPosition({
+        enableHighAccuracy: true,
+        timeout,
+        maximumAge: 15000,
+      });
+      return {
+        lat: pos.coords.latitude,
+        lng: pos.coords.longitude,
+        acc: pos.coords.accuracy,
+      };
+    } catch {
+      /* fall through to navigator.geolocation */
+    }
+  }
   return new Promise((resolve) => {
     if (!navigator.geolocation) return resolve(null);
     navigator.geolocation.getCurrentPosition(

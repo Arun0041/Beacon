@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { motion } from "motion/react";
 import {
   AlertTriangle,
@@ -35,6 +36,7 @@ import {
 } from "../../lib/types";
 import { SevBadge, StatusBadge, hazardMeta } from "../../components/Badge";
 import { DELIVERY_LABELS } from "../../lib/types";
+import NearbyDevices from "../../components/NearbyDevices";
 import Sheet from "../../components/Sheet";
 
 const HOLD_MS = 1500;
@@ -119,11 +121,13 @@ function DeliveryStrip({ eventId }: { eventId?: string }) {
 }
 
 export default function Home() {
+  const navigate = useNavigate();
   const me = useNet((s) => s.me);
   const sos = useNet((s) => s.sos);
   const hazards = useNet((s) => s.hazards);
   const checkins = useNet((s) => s.checkins);
   const mySosId = useNet((s) => s.mySosId);
+  const nearbyDevices = useNet((s) => s.nearbyDevices);
 
   const [prog, setProg] = useState(0);
   const [sosSheet, setSosSheet] = useState(false);
@@ -416,6 +420,9 @@ export default function Home() {
             >
               Edit details
             </button>
+            <button className="btn btn-secondary btn-sm" onClick={() => navigate("/profile")}>
+              Share QR
+            </button>
             <button
               className="btn btn-ghost-danger btn-sm flex-1"
               onClick={async () => {
@@ -520,6 +527,15 @@ export default function Home() {
         </button>
         <Strobe />
       </div>
+
+      {/* nearby devices */}
+      <section className="mt-6">
+        <div className="mb-2 flex items-center justify-between px-1">
+          <h3 className="text-[14px] font-semibold text-ink">Nearby devices</h3>
+          <span className="text-[12px] text-ink3">{nearbyDevices.length} visible</span>
+        </div>
+        <NearbyDevices compact />
+      </section>
 
       {/* activity */}
       <section className="mt-6">

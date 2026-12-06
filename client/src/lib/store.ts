@@ -12,12 +12,22 @@ import type { MeshHealth } from "./netTypes";
 
 export type Me = { id: string; name: string };
 
+export type NearbyDevice = {
+  id: string;
+  name: string;
+  transport: "webrtc" | "qr-p2p" | "native" | "lan-ws" | "same-device";
+  connected: boolean;
+  rttMs: number | null;
+  lastSeen: number | null;
+};
+
 export type TickerItem = { id: string; ts: number; text: string; color: string };
 
 export type NetState = {
   me: Me | null;
   conn: "connecting" | "online" | "offline";
   peers: PeerInfo[];
+  nearbyDevices: NearbyDevice[];
   battery: number | null;
   serverOnline: boolean;
   lastSync: number | null;
@@ -118,6 +128,7 @@ export const useNet = create<NetState>()(() => ({
   me: loadMe(),
   conn: "connecting",
   peers: [],
+  nearbyDevices: [],
   battery: null,
   serverOnline: false,
   lastSync: null,

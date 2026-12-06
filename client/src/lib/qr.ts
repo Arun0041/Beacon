@@ -5,7 +5,7 @@ import {
   type QrEmergencyPayload,
 } from "@beacon/shared";
 import { deviceIdFromKey, seedFromBase64 } from "@beacon/crypto";
-import { createSignedEvent } from "./events";
+import { createSignedEvent, verifyEventEnvelope, type StoredEvent } from "./events";
 import { useNet } from "./store";
 
 /**
@@ -23,19 +23,33 @@ export async function buildQrPayload(params: {
   category?: string;
   manualLocation?: boolean;
 }): Promise<{ payload: QrEmergencyPayload; json: string }> {
+  const compactPayload = {
+    kind: params.kind,
+    lat: params.lat,
+    lng: params.lng,
+    severity: params.severity,
+    category: params.category ?? "other",
+    tags: [] as string[],
+    note: (params.note ?? "").slice(0, 600),
+    manualLocation: params.manualLocation ?? false,
+    accessibility: [] as string[],
+    preferredLanguage: "",
+    evidence: [] as Array<{
+      id: string;
+      mime: "image/jpeg" | "image/png" | "image/webp";
+      dataB64: string;
+    }>,
+    iceSealed: [] as Array<{
+      keyId: string;
+      ephemeralPublicKey: string;
+      nonce: string;
+      ciphertext: string;
+    }>,
+  };
   const event = await createSignedEvent({
     type: "sos.created",
     entityId: `qr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
-    payload: {
-      kind: params.kind,
-      lat: params.lat,
-      lng: params.lng,
-      severity: params.severity,
-      category: params.category ?? "other",
-      tags: [],
-      note: params.note ?? "",
-      manualLocation: params.manualLocation ?? false,
-    },
+    payload: compactPayload,
   });
   const payload: QrEmergencyPayload = {
     qrVersion: QR_PROTOCOL_VERSION,
@@ -46,14 +60,14 @@ export async function buildQrPayload(params: {
       type: "sos.created",
       entityId: event.entityId,
       payload: {
-        kind: params.kind,
-        lat: params.lat,
-        lng: params.lng,
-        severity: params.severity,
-        category: params.category ?? "other",
-        note: (params.note ?? "").slice(0, 600),
+        kind: compactPayload.kind,
+        lat: compactPayload.lat,
+        lng: compactPayload.lng,
+        severity: compactPayload.severity,
+        category: compactPayload.category,
+        note: compactPayload.note,
         affectedCount: undefined,
-        manualLocation: params.manualLocation ?? false,
+        manualLocation: compactPayload.manualLocation,
       },
       ts: event.ts,
       seq: event.seq,
@@ -64,6 +78,43 @@ export async function buildQrPayload(params: {
     expiresAt: Date.now() + qrMaxAgeMs(),
   };
   return { payload, json: JSON.stringify(payload) };
+}
+
+/** Reconstruct the canonical EventEnvelope from a validated QR transfer payload. */
+export function qrToStoredEvent(p: QrEmergencyPayload): StoredEvent {
+  return {
+    v: 1,
+    eventId: p.payloadId,
+    entityId: p.event.entityId,
+    type: p.event.type,
+    incidentId: null,
+    author: {
+      deviceId: p.deviceId,
+      signingPublicKey: p.signingPublicKey,
+    },
+    payload: {
+      kind: p.event.payload.kind,
+      lat: p.event.payload.lat,
+      lng: p.event.payload.lng,
+      severity: p.event.payload.severity,
+      category: p.event.payload.category ?? "other",
+      tags: [],
+      note: p.event.payload.note ?? "",
+      ...(p.event.payload.affectedCount !== undefined
+        ? { affectedCount: p.event.payload.affectedCount }
+        : {}),
+      manualLocation: p.event.payload.manualLocation ?? false,
+      accessibility: [],
+      preferredLanguage: "",
+      evidence: [],
+      iceSealed: [],
+    },
+    ts: p.event.ts,
+    seq: p.event.seq,
+    prevEventId: p.event.prevEventId ?? null,
+    sig: p.sig,
+    verified: true,
+  };
 }
 
 /** Validate an imported QR payload (schema + expiry + identity binding). */
@@ -83,13 +134,24 @@ export function validateQrPayload(
   } catch {
     return { ok: false, reason: "unparseable author key" };
   }
+  const eventCheck = verifyEventEnvelope(qrToStoredEvent(p));
+  if (!eventCheck.ok) {
+    return { ok: false, reason: eventCheck.reason };
+  }
   return { ok: true, payload: p };
 }
 
-/** Import a validated QR payload through the portal (server re-verifies). */
+/**
+ * Import a validated QR payload.
+ *
+ * Works both offline and online:
+ *  - Always verifies the Ed25519 signature locally, stores it into the mesh
+ *    Y.Doc, broadcasts to P2P peers, and queues it in the data-mule outbox.
+ *  - If the portal is reachable, also forwards immediately to /api/sync/qr.
+ */
 export async function importQrPayload(
   json: string,
-): Promise<{ ok: boolean; reason?: string; duplicate?: boolean }> {
+): Promise<{ ok: boolean; reason?: string; duplicate?: boolean; queuedOffline?: boolean }> {
   let raw: unknown;
   try {
     raw = JSON.parse(json);
@@ -99,6 +161,11 @@ export async function importQrPayload(
   const check = validateQrPayload(raw);
   if (!check.ok) return { ok: false, reason: check.reason };
   if (json.length > 2400) return { ok: false, reason: "payload exceeds QR capacity" };
+
+  const stored = qrToStoredEvent(check.payload);
+  const { mesh } = await import("./net");
+  await mesh.importRelayedEvent(stored);
+
   try {
     const res = await fetch("/api/sync/qr", {
       method: "POST",
@@ -107,19 +174,19 @@ export async function importQrPayload(
     });
     if (!res.ok) {
       const body = (await res.json().catch(() => null)) as { error?: string } | null;
-      return { ok: false, reason: body?.error ?? `import failed (HTTP ${res.status})` };
+      return {
+        ok: true,
+        queuedOffline: true,
+        reason: body?.error ?? `saved offline; portal returned HTTP ${res.status}`,
+      };
     }
     const body = (await res.json()) as { ok: boolean; duplicate?: boolean };
-    // store locally so the reporting device's mesh sees it too
-    const { mesh } = await import("./net");
-    const verified = check.payload as unknown as import("./events").StoredEvent;
-    await mesh.applyServerEvents([verified]);
     useNet.setState((s) => ({
       delivery: { ...s.delivery, [check.payload.payloadId]: "received_by_server" },
     }));
     return { ok: true, duplicate: body.duplicate };
   } catch {
-    return { ok: false, reason: "portal unreachable — payload kept for later retry" };
+    return { ok: true, queuedOffline: true };
   }
 }
 

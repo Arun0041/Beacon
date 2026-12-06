@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, Crosshair } from "lucide-react";
+import { AlertTriangle, Crosshair, MapPin } from "lucide-react";
 import { mesh } from "../../lib/net";
 import { useNet } from "../../lib/store";
 import { CENTRE } from "../../lib/config";
-import { fmtAgo, fmtTime } from "../../lib/geo";
+import { fmtAgo, fmtTime, getLocation } from "../../lib/geo";
 import { hazardMeta, severityColor } from "../../components/Badge";
 import MapCanvas, { type MapMarker } from "../../components/MapCanvas";
 import Sheet from "../../components/Sheet";
@@ -19,6 +19,7 @@ export default function MapView() {
   const sos = useNet((s) => s.sos);
   const hazards = useNet((s) => s.hazards);
   const shelters = useNet((s) => s.shelters);
+  const checkins = useNet((s) => s.checkins);
 
   const [myLoc, setMyLoc] = useState<{ lat: number; lng: number; acc?: number } | null>(null);
   const [pickKind, setPickKind] = useState<HazardKind | null>(null);
@@ -68,9 +69,32 @@ export default function MapView() {
       lat: sh.lat,
       lng: sh.lng,
       html: `<div class="mk-shelter">+</div>`,
-      popup: `<b>Shelter · ${esc(sh.name)}</b><br/>Capacity ${sh.capacity}` + (sh.contact ? `<br/><span style="color:#98a2b3">${esc(sh.contact)}</span>` : ""),
+      popup:
+        `<b>Shelter · ${esc(sh.name)}</b><br/>Capacity ${sh.capacity}` +
+        (sh.contact ? `<br/><span style="color:#98a2b3">${esc(sh.contact)}</span>` : ""),
+    })),
+    ...checkins.map<MapMarker>((c) => ({
+      id: `chk-${c.deviceId}`,
+      lat: c.lat,
+      lng: c.lng,
+      html: `<div class="mk" style="background:#059669;border:2px solid #fff"></div>`,
+      popup: `<b>Shared location · ${esc(c.name || c.deviceId.slice(0, 8))}</b><br/><span style="color:#98a2b3">${fmtAgo(c.ts)}</span>`,
     })),
   ];
+
+  async function shareMyLocation() {
+    const pos = myLoc ?? (await getLocation(3000));
+    const lat = pos?.lat ?? CENTRE[0];
+    const lng = pos?.lng ?? CENTRE[1];
+    await mesh.createCheckin(lat, lng);
+    toast(
+      "Location shared",
+      pos
+        ? "Broadcast to nearby mesh peers & queued for portal."
+        : "Shared fallback pin (no GPS fix).",
+      "ok",
+    );
+  }
 
   function confirmHazard() {
     if (!pickKind || !pin) return;
@@ -98,12 +122,15 @@ export default function MapView() {
         <Legend color={severityColor.critical} label="SOS emergency" round />
         <Legend color="#d97706" label="Help request" />
         <Legend color={hazardMeta.flood.color} label="Hazard" />
+        <Legend color="#059669" label="Shared location" round />
         <Legend color="#059669" label="Shelter" shelter />
       </div>
 
       {placing && (
         <div className="absolute left-1/2 top-3 z-30 flex -translate-x-1/2 items-center gap-3 rounded-full border border-amberline bg-amberbg px-4 py-2 shadow-sm">
-          <span className="text-[12.5px] font-medium text-amber">Tap the map to place the hazard</span>
+          <span className="text-[12.5px] font-medium text-amber">
+            Tap the map to place the hazard
+          </span>
           <button
             className="text-[12px] font-medium text-ink2 underline"
             onClick={() => {
@@ -117,16 +144,30 @@ export default function MapView() {
       )}
 
       {!placing && (
-        <button
-          className="btn btn-secondary absolute bottom-[86px] right-3 z-30 shadow-[0_6px_20px_rgba(16,24,40,0.14)]"
-          onClick={() => setPickKind("flood")}
-        >
-          <AlertTriangle size={15} className="text-amber" />
-          Report hazard
-        </button>
+        <div className="absolute bottom-[86px] right-3 z-30 flex flex-col gap-2">
+          <button
+            className="btn btn-secondary shadow-[0_6px_20px_rgba(16,24,40,0.14)]"
+            onClick={() => void shareMyLocation()}
+          >
+            <MapPin size={15} className="text-green" />
+            Share location
+          </button>
+          <button
+            className="btn btn-secondary shadow-[0_6px_20px_rgba(16,24,40,0.14)]"
+            onClick={() => setPickKind("flood")}
+          >
+            <AlertTriangle size={15} className="text-amber" />
+            Report hazard
+          </button>
+        </div>
       )}
 
-      <Sheet open={!!pickKind && !pin} onClose={() => setPickKind(null)} title="Report a hazard" subtitle="Warns everyone nearby and reroutes safe paths.">
+      <Sheet
+        open={!!pickKind && !pin}
+        onClose={() => setPickKind(null)}
+        title="Report a hazard"
+        subtitle="Warns everyone nearby and reroutes safe paths."
+      >
         <div className="grid grid-cols-2 gap-2.5">
           {KINDS.map((k) => {
             const meta = hazardMeta[k];
@@ -196,7 +237,17 @@ export default function MapView() {
   );
 }
 
-function Legend({ color, label, round, shelter }: { color: string; label: string; round?: boolean; shelter?: boolean }) {
+function Legend({
+  color,
+  label,
+  round,
+  shelter,
+}: {
+  color: string;
+  label: string;
+  round?: boolean;
+  shelter?: boolean;
+}) {
   return (
     <div className="flex items-center gap-2 text-[11.5px] font-medium text-ink2">
       {shelter ? (
@@ -204,7 +255,10 @@ function Legend({ color, label, round, shelter }: { color: string; label: string
           +
         </span>
       ) : (
-        <span className={`mk ${round ? "" : "mk-help"}`} style={{ background: color, width: 11, height: 11 }} />
+        <span
+          className={`mk ${round ? "" : "mk-help"}`}
+          style={{ background: color, width: 11, height: 11 }}
+        />
       )}
       {label}
     </div>

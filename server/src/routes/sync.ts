@@ -19,6 +19,7 @@ import { ipOf, rateLimit } from "../ratelimit.js";
 import { signReceipt, serverIdentity } from "../identity.js";
 import { audit } from "../audit.js";
 import { log } from "../logger.js";
+import { broadcastSyncWake } from "../ws.js";
 
 /**
  * Data-mule ingest, protocol v2.
@@ -446,6 +447,10 @@ async function ingestV2(
     });
   }
 
+  if (appliedIds.length > 0) {
+    broadcastSyncWake(deviceId);
+  }
+
   return {
     ok: true as const,
     protocol: 2 as const,
@@ -629,6 +634,10 @@ async function ingestLegacyV1(body: Record<string, unknown>, requestId?: string)
   const cursorRow = await pool.query(`SELECT COALESCE(MAX(log_id), 0) AS cursor FROM event_log`);
   const cursor = Number((cursorRow.rows[0] as { cursor: string | number }).cursor);
   void requestId;
+  if (pushed > 0) {
+    broadcastSyncWake(deviceId);
+  }
+
   return {
     ok: true as const,
     protocol: 1 as const,
@@ -652,7 +661,8 @@ sync.post(
   asyncHandler(async (req, res) => {
     const body = qrSchema.safeParse(req.body ?? {});
     if (!body.success) return res.status(400).json({ error: "invalid qr payload" });
-    const { QR_PROTOCOL_VERSION, qrMaxAgeMs } = await import("@beacon/shared");
+    const { QR_PROTOCOL_VERSION, qrMaxAgeMs, QrEmergencyPayloadSchema } =
+      await import("@beacon/shared");
     const raw = body.data.payload as Record<string, unknown>;
     if (raw.qrVersion !== QR_PROTOCOL_VERSION) {
       return res.status(400).json({ error: `qr protocol mismatch (want ${QR_PROTOCOL_VERSION})` });
@@ -663,7 +673,41 @@ sync.post(
     if (!issuedAt || !expiresAt || expiresAt < now || now - issuedAt > qrMaxAgeMs()) {
       return res.status(400).json({ error: "qr payload expired or invalid timestamps" });
     }
-    const outcome = await verifyPipeline(raw, portalSigningKeyB64());
+    let eventInput: unknown = raw;
+    const qrParsed = QrEmergencyPayloadSchema.safeParse(raw);
+    if (qrParsed.success) {
+      const p = qrParsed.data;
+      eventInput = {
+        v: 1,
+        eventId: p.payloadId,
+        entityId: p.event.entityId,
+        type: p.event.type,
+        incidentId: null,
+        author: { deviceId: p.deviceId, signingPublicKey: p.signingPublicKey },
+        payload: {
+          kind: p.event.payload.kind,
+          lat: p.event.payload.lat,
+          lng: p.event.payload.lng,
+          severity: p.event.payload.severity,
+          category: p.event.payload.category ?? "other",
+          tags: [],
+          note: p.event.payload.note ?? "",
+          ...(p.event.payload.affectedCount !== undefined
+            ? { affectedCount: p.event.payload.affectedCount }
+            : {}),
+          manualLocation: p.event.payload.manualLocation ?? false,
+          accessibility: [],
+          preferredLanguage: "",
+          evidence: [],
+          iceSealed: [],
+        },
+        ts: p.event.ts,
+        seq: p.event.seq,
+        prevEventId: p.event.prevEventId ?? null,
+        sig: p.sig,
+      };
+    }
+    const outcome = await verifyPipeline(eventInput, portalSigningKeyB64());
     if ("rejection" in outcome) {
       return res.status(400).json({ ok: false, rejected: [outcome.rejection] });
     }
@@ -673,6 +717,7 @@ sync.post(
       return res.json({ ok: true, duplicate: true });
     }
     await project(event, event.author.deviceId);
+    broadcastSyncWake(event.author.deviceId);
     const receipt = await signReceipt(event.eventId, "received");
     res.json({ ok: true, applied: 1, eventId: event.eventId, receipt });
   }),

@@ -94,6 +94,7 @@ export const ChatMessageSchema = z.object({
   id: z.string(),
   ch: ChannelSchema,
   from: z.string(),
+  senderName: z.string().max(80).optional(),
   text: z.string(),
   ts: z.number(),
 });

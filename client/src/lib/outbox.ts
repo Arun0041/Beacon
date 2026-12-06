@@ -78,6 +78,18 @@ export async function markReceived(eventIds: string[]): Promise<void> {
   await updateDepth();
 }
 
+export async function markFailed(eventIds: string[]): Promise<void> {
+  const d = await db();
+  for (const id of eventIds) {
+    const item = (await d.get(STORE, id)) as PendingEvent | undefined;
+    if (!item) continue;
+    item.attempts = MAX_ATTEMPTS;
+    item.failed = true;
+    await d.put(STORE, item);
+  }
+  await updateDepth();
+}
+
 export async function markAttempted(batch: PendingEvent[]): Promise<void> {
   const d = await db();
   for (const item of batch) {

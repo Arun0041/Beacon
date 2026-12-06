@@ -87,6 +87,29 @@ export function verifyEventEnvelope(raw: unknown): VerifyResult {
   return result;
 }
 
+function seqStorageKey(deviceId: string): string {
+  return `beacon.seq.${deviceId}`;
+}
+
+function readStoredSeq(deviceId: string): number {
+  try {
+    const raw = localStorage.getItem(seqStorageKey(deviceId));
+    const n = raw ? Number(raw) : 0;
+    return Number.isFinite(n) && n >= 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function advanceSeqFloor(deviceId: string, nextSeq: number): void {
+  try {
+    const prev = readStoredSeq(deviceId);
+    if (nextSeq > prev) localStorage.setItem(seqStorageKey(deviceId), String(nextSeq));
+  } catch {
+    /* storage unavailable */
+  }
+}
+
 export async function createSignedEvent(params: {
   type: EventType;
   entityId: string;
@@ -94,7 +117,10 @@ export async function createSignedEvent(params: {
   prevEventId?: string | null;
 }): Promise<StoredEvent> {
   const identity = await ensureIdentity();
-  const seqRow = highestLocalSeq() + 1;
+  // Strictly monotonic across page reloads and offline sessions so the
+  // portal's replay guard never rejects new events after a refresh.
+  const seqRow = Math.max(highestLocalSeq(), readStoredSeq(identity.deviceId)) + 1;
+  advanceSeqFloor(identity.deviceId, seqRow);
   const envelope: Record<string, unknown> = {
     v: 1,
     eventId: `${Date.now().toString(36)}-${crypto.randomUUID?.() ?? Math.random().toString(36).slice(2)}`,
@@ -253,11 +279,16 @@ export function buildViews(
         ts: raw.ts,
       });
     } else if (raw.type === "chat.message") {
-      const p = raw.payload as { ch: "general" | "rescue"; text: string };
+      const p = raw.payload as {
+        ch: "general" | "rescue" | "announcements";
+        text: string;
+        senderName?: string;
+      };
       messages.push({
         id: raw.entityId,
         ch: p.ch,
         from: raw.author.deviceId,
+        ...(p.senderName ? { senderName: p.senderName } : {}),
         text: p.text,
         ts: raw.ts,
       });

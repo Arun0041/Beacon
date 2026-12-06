@@ -53,6 +53,14 @@ function broadcastPeers() {
   }
 }
 
+/** Notify online citizen devices on /ws/mesh that new events are ready to pull. */
+export function broadcastSyncWake(excludeDeviceId?: string): void {
+  for (const [id, client] of meshClients) {
+    if (excludeDeviceId && id === excludeDeviceId) continue;
+    send(client.ws, { t: "sync.wake" });
+  }
+}
+
 function send(ws: WebSocket, msg: unknown) {
   if (ws.readyState !== WebSocket.OPEN) return;
   try {
@@ -116,6 +124,21 @@ meshWss.on("connection", (raw) => {
     if (msg.t === "signal" && peerId) {
       const target = meshClients.get(String(msg.to));
       if (target) send(target.ws, { t: "signal", from: peerId, data: msg.data });
+      return;
+    }
+    // Online fallback relay for signed events when WebRTC DataChannels cannot
+    // traverse NAT/AP-isolated Wi-Fi. Recipients verify Ed25519 signatures locally.
+    if (msg.t === "relay" && peerId && msg.event && typeof msg.event === "object") {
+      const targetId = typeof msg.to === "string" ? msg.to : null;
+      if (targetId) {
+        const target = meshClients.get(targetId);
+        if (target) send(target.ws, { t: "relay", from: peerId, event: msg.event });
+      } else {
+        for (const [id, client] of meshClients) {
+          if (id === peerId) continue;
+          send(client.ws, { t: "relay", from: peerId, event: msg.event });
+        }
+      }
     }
   });
 

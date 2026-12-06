@@ -1,19 +1,42 @@
+import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
 import type { MeshTransport } from "./netTypes";
+import { getDeviceId, useNet } from "./store";
 
 /**
  * Native bridge detection + nearby-transport integration point.
  *
- * When the Beacon Android app (Capacitor) ships with the native
- * NearbyDiscovery plugin (Wi-Fi Direct / nearby discovery), the plugin
- * registers `window.BeaconNative` and NativeTransport takes over peer
- * transport — with the same frame protocol and signed-event rules as the
- * WebRTC path. In the plain PWA the bridge is absent and WebRTC remains.
+ * Supports:
+ *  1. `BeaconNearby` Capacitor plugin (Android Google Nearby Connections:
+ *     Bluetooth + BLE + Wi-Fi Direct phone-to-phone without a router).
+ *  2. Custom `window.BeaconNative` bridge (tests / custom wrappers).
+ *
+ * In the plain web PWA, neither is present and WebRTC remains active.
  */
+
+type BeaconNearbyPeer = { id: string; name: string };
+
+interface BeaconNearbyPlugin {
+  requestNearbyPermissions(): Promise<{ granted: boolean }>;
+  start(options: { deviceId: string; displayName: string }): Promise<void>;
+  stop(): Promise<void>;
+  connectedPeers(): Promise<{ peers: BeaconNearbyPeer[] }>;
+  send(options: { peerId: string; dataB64: string }): Promise<{ ok: boolean }>;
+  broadcast(options: { dataB64: string }): Promise<{ count: number }>;
+  addListener(
+    eventName: "frame",
+    cb: (data: { peerId: string; dataB64: string }) => void,
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: "peersChanged",
+    cb: (data: { peers: BeaconNearbyPeer[] }) => void,
+  ): Promise<PluginListenerHandle>;
+}
+
+const BeaconNearby = registerPlugin<BeaconNearbyPlugin>("BeaconNearby");
 
 declare global {
   interface Window {
     BeaconNative?: {
-      /** Start nearby discovery. Rejects when radios/permissions unavailable. */
       start(): Promise<void>;
       stop(): Promise<void>;
       send(peerId: string, frame: Uint8Array): Promise<boolean>;
@@ -24,51 +47,180 @@ declare global {
   }
 }
 
-export function nativeBridgeAvailable(): boolean {
-  return typeof window !== "undefined" && !!window.BeaconNative;
+const nativePeerNames = new Map<string, string>();
+
+export function getNativePeerName(peerId: string): string | undefined {
+  return nativePeerNames.get(peerId);
 }
 
-/** Build a MeshTransport over the native bridge, if present. */
-export function createNativeTransport(): MeshTransport | null {
-  if (!nativeBridgeAvailable()) return null;
-  const native = window.BeaconNative!;
-  const frameHandlers: Array<(peerId: string, frame: Uint8Array) => void> = [];
-  const peerHandlers: Array<() => void> = [];
+export function isCapacitorNative(): boolean {
+  try {
+    return Capacitor.isNativePlatform();
+  } catch {
+    return false;
+  }
+}
 
-  native.onFrame((peerId, frame) => {
-    for (const h of frameHandlers) h(peerId, new Uint8Array(frame));
-  });
-  native.onPeersChanged(() => {
-    for (const h of peerHandlers) h();
-  });
+export function nativeBridgeAvailable(): boolean {
+  if (typeof window === "undefined") return false;
+  return (
+    Boolean(window.BeaconNative) ||
+    (isCapacitorNative() && Capacitor.isPluginAvailable("BeaconNearby"))
+  );
+}
 
-  return {
-    id: "native-nearby",
-    start() {
-      void native.start().catch(() => {
-        /* radios/permission unavailable — WebRTC fallback stays active */
+export async function requestNativeNearbyPermissions(): Promise<boolean> {
+  if (!isCapacitorNative() || !Capacitor.isPluginAvailable("BeaconNearby")) return false;
+  try {
+    const res = await BeaconNearby.requestNearbyPermissions();
+    return Boolean(res.granted);
+  } catch {
+    return false;
+  }
+}
+
+function bytesToB64(bytes: Uint8Array): string {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+function b64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+
+/** Build a MeshTransport over the Capacitor Nearby plugin or window.BeaconNative. */
+export function createNativeTransport(onUnavailable?: () => void): MeshTransport | null {
+  if (typeof window === "undefined") return null;
+
+  if (window.BeaconNative) {
+    const native = window.BeaconNative;
+    const frameHandlers: Array<(peerId: string, frame: Uint8Array) => void> = [];
+    const peerHandlers: Array<() => void> = [];
+    let cachedPeers: string[] = [];
+
+    async function refreshPeers(): Promise<string[]> {
+      try {
+        cachedPeers = await native.connectedPeers();
+      } catch {
+        cachedPeers = [];
+      }
+      return cachedPeers;
+    }
+
+    native.onFrame((peerId, frame) => {
+      if (!cachedPeers.includes(peerId)) cachedPeers = [...cachedPeers, peerId];
+      for (const h of frameHandlers) h(peerId, new Uint8Array(frame));
+    });
+    native.onPeersChanged(() => {
+      void refreshPeers().then(() => {
+        for (const h of peerHandlers) h();
       });
-    },
-    stop() {
-      void native.stop().catch(() => {});
-    },
-    connectedPeers() {
-      // async bridge — snapshot syncs through peerHandlers
-      void native.connectedPeers().catch(() => []);
-      return [];
-    },
-    send(peerId, frame) {
-      void native.send(peerId, frame);
-      return true;
-    },
-    broadcast() {
-      return {};
-    },
-    onFrame(cb) {
-      frameHandlers.push(cb);
-    },
-    onPeersChanged(cb) {
-      peerHandlers.push(cb);
-    },
-  };
+    });
+
+    return {
+      id: "native-nearby",
+      start() {
+        void native
+          .start()
+          .then(() => refreshPeers())
+          .then(() => {
+            for (const h of peerHandlers) h();
+          })
+          .catch(() => onUnavailable?.());
+      },
+      stop() {
+        void native.stop().catch(() => {});
+      },
+      connectedPeers() {
+        return cachedPeers;
+      },
+      send(peerId, frame) {
+        void native.send(peerId, frame);
+        return true;
+      },
+      broadcast(frame) {
+        const out: Record<string, boolean> = {};
+        for (const peerId of cachedPeers) {
+          void native.send(peerId, frame);
+          out[peerId] = true;
+        }
+        return out;
+      },
+      onFrame(cb) {
+        frameHandlers.push(cb);
+      },
+      onPeersChanged(cb) {
+        peerHandlers.push(cb);
+      },
+    };
+  }
+
+  if (isCapacitorNative() && Capacitor.isPluginAvailable("BeaconNearby")) {
+    const frameHandlers: Array<(peerId: string, frame: Uint8Array) => void> = [];
+    const peerHandlers: Array<() => void> = [];
+    let cachedPeers: string[] = [];
+    let listenersAttached = false;
+
+    const applyPeerList = (peers: BeaconNearbyPeer[]) => {
+      cachedPeers = peers.map((p) => {
+        if (p.name) nativePeerNames.set(p.id, p.name.split("|")[0] || p.name);
+        return p.id;
+      });
+    };
+
+    const ensureListeners = () => {
+      if (listenersAttached) return;
+      listenersAttached = true;
+      void BeaconNearby.addListener("frame", ({ peerId, dataB64 }) => {
+        if (!cachedPeers.includes(peerId)) cachedPeers = [...cachedPeers, peerId];
+        const bytes = b64ToBytes(dataB64);
+        for (const h of frameHandlers) h(peerId, bytes);
+      });
+      void BeaconNearby.addListener("peersChanged", ({ peers }) => {
+        applyPeerList(peers ?? []);
+        for (const h of peerHandlers) h();
+      });
+    };
+
+    return {
+      id: "native-nearby",
+      start() {
+        ensureListeners();
+        const displayName = useNet.getState().me?.name || "Beacon";
+        void BeaconNearby.start({ deviceId: getDeviceId(), displayName })
+          .then(() => BeaconNearby.connectedPeers())
+          .then(({ peers }) => {
+            applyPeerList(peers ?? []);
+            for (const h of peerHandlers) h();
+          })
+          .catch(() => onUnavailable?.());
+      },
+      stop() {
+        void BeaconNearby.stop().catch(() => {});
+      },
+      connectedPeers() {
+        return cachedPeers;
+      },
+      send(peerId, frame) {
+        void BeaconNearby.send({ peerId, dataB64: bytesToB64(frame) }).catch(() => {});
+        return true;
+      },
+      broadcast(frame) {
+        void BeaconNearby.broadcast({ dataB64: bytesToB64(frame) }).catch(() => {});
+        const out: Record<string, boolean> = {};
+        for (const peerId of cachedPeers) out[peerId] = true;
+        return out;
+      },
+      onFrame(cb) {
+        frameHandlers.push(cb);
+      },
+      onPeersChanged(cb) {
+        peerHandlers.push(cb);
+      },
+    };
+  }
+
+  return null;
 }

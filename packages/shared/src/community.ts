@@ -52,6 +52,8 @@ export const ChatMessagePayloadSchema = z.object({
   /** Public messages carry text; sealed private messages leave it empty —
    * plaintext never crosses the wire for private channels. */
   text: z.string().max(2000).default(""),
+  /** Optional display callsign of the sender so offline/online peers see names without presence. */
+  senderName: z.string().max(80).optional(),
   /** Private messages: sealed envelopes per recipient; plaintext absent. */
   sealed: z
     .array(

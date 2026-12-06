@@ -1,8 +1,9 @@
 import * as Y from "yjs";
 import { IndexeddbPersistence } from "y-indexeddb";
-import { getDeviceId, mySos, saveMe, useNet, type Me } from "./store";
+import { getDeviceId, mySos, saveMe, useNet, type Me, type NearbyDevice } from "./store";
 import { uid } from "./uid";
 import { getICE } from "./ice";
+import { notifyInboundEvent } from "./notify";
 import type {
   Channel,
   ChatMessage,
@@ -14,6 +15,7 @@ import type {
   SosRecord,
 } from "./types";
 import {
+  advanceSeqFloor,
   buildViews,
   createSignedEvent,
   raiseDelivery,
@@ -24,10 +26,22 @@ import {
 import { sealIceCard } from "./responderKeys";
 import { enqueue } from "./outbox";
 import type { MeshHealth, MeshTransport } from "./netTypes";
-import { chunkJson, planDials } from "./meshLogic";
-import { createNativeTransport, nativeBridgeAvailable } from "./native";
+import {
+  chunkJson,
+  decodeEventTransfer,
+  decodePairingCode,
+  encodeEventTransfer,
+  encodePairingCode,
+  planDials,
+} from "./meshLogic";
+import { createNativeTransport, getNativePeerName, nativeBridgeAvailable } from "./native";
 import { onBatteryChange } from "./power";
 export { gatewayScore } from "./meshLogic";
+
+let syncTrigger: (() => void) | null = null;
+export function registerSyncTrigger(fn: () => void): void {
+  syncTrigger = fn;
+}
 
 /**
  * Beacon mesh engine — adaptive partial mesh over signed events.
@@ -112,8 +126,18 @@ class Mesh {
   private channels = new Map<string, RTCDataChannel>();
   private pendingCandidates = new Map<string, RTCIceCandidateInit[]>();
   private dialing = new Set<string>();
+  private dialTimers = new Map<string, number>();
   private candidates: PeerInfo[] = [];
+  private manualPeers = new Map<string, PeerInfo>();
+  private offlinePending = new Map<string, { pc: RTCPeerConnection }>();
+  private knownNames = new Map<string, string>();
+  private gatewayUpdatedAt = new Map<string, number>();
   private peerStats = new Map<string, PeerStats>();
+  private bc: BroadcastChannel | null = null;
+  private bcTabId = `tab-${Math.random().toString(36).slice(2, 8)}`;
+  private bcPeers = new Map<string, { id: string; name: string; ts: number }>();
+  private hydrated = false;
+  private knownEventIds = new Set<string>();
   /** Native nearby transport (Capacitor bridge) when present; WebRTC otherwise. */
   private nativeTransport: MeshTransport | null = null;
   /** Peers heard from over the native transport (bridge reports changes asynchronously). */
@@ -137,21 +161,223 @@ class Mesh {
   private dupDropped = 0;
 
   constructor() {
-    new IndexeddbPersistence("lifeline-mesh", this.doc);
+    const persistence = new IndexeddbPersistence("lifeline-mesh", this.doc);
+    persistence.on("synced", () => {
+      for (const id of this.events.keys()) this.knownEventIds.add(id);
+      this.hydrated = true;
+      this.syncSeqFromEvents();
+      this.rebuild();
+    });
+    if (typeof window !== "undefined") {
+      window.setTimeout(() => {
+        if (!this.hydrated) {
+          for (const id of this.events.keys()) this.knownEventIds.add(id);
+          this.hydrated = true;
+        }
+      }, 1500);
+    }
     setSeqProvider(() => this.seqCounter);
+    if (typeof BroadcastChannel !== "undefined") {
+      try {
+        this.bc = new BroadcastChannel("beacon-mesh-v1");
+        this.bc.onmessage = (e) => {
+          const msg = e.data as {
+            t?: string;
+            u?: number[];
+            ev?: StoredEvent;
+            tabId?: string;
+            id?: string;
+            name?: string;
+          } | null;
+          if (!msg) return;
+          if (msg.t === "yjs" && Array.isArray(msg.u)) {
+            Y.applyUpdate(this.doc, new Uint8Array(msg.u), "remote-frame");
+          } else if (msg.t === "event" && msg.ev && verifyEventEnvelope(msg.ev).ok) {
+            if (!this.events.get(msg.ev.eventId)) {
+              void this.storeEvent(msg.ev);
+            }
+          } else if (msg.t === "bc.hello" && msg.tabId && msg.tabId !== this.bcTabId) {
+            const isNew = !this.bcPeers.has(msg.tabId);
+            this.bcPeers.set(msg.tabId, {
+              id: msg.id ?? msg.tabId,
+              name: msg.name || "Local tab",
+              ts: Date.now(),
+            });
+            if (isNew) {
+              this.sendBcHello();
+              this.bc?.postMessage({
+                t: "yjs",
+                u: Array.from(Y.encodeStateAsUpdate(this.doc)),
+              });
+            }
+            this.rebuild();
+          } else if (msg.t === "bc.bye" && msg.tabId) {
+            if (this.bcPeers.delete(msg.tabId)) this.rebuild();
+          }
+        };
+        this.sendBcHello();
+        if (typeof window !== "undefined") {
+          window.addEventListener("beforeunload", () => {
+            this.bc?.postMessage({ t: "bc.bye", tabId: this.bcTabId });
+          });
+        }
+      } catch {
+        this.bc = null;
+      }
+    }
     this.doc.on("update", (update: Uint8Array, origin: unknown) => {
       this.rebuild();
       // CRDT gossip (P2) to peers that did not produce this update.
       if (origin !== "remote-frame") {
         this.broadcastFrame(FrameType.Yjs, update, PRIORITY.P2_INCIDENT);
+        this.bc?.postMessage({ t: "yjs", u: Array.from(update) });
       }
     });
     this.rebuild();
   }
 
+  private sendBcHello() {
+    this.bc?.postMessage({
+      t: "bc.hello",
+      tabId: this.bcTabId,
+      id: getDeviceId(),
+      name: myName() || getDeviceId().slice(0, 8),
+    });
+  }
+
   /* ----- derived views + legacy merge ----- */
 
+  private syncSeqFromEvents() {
+    const myId = getDeviceId();
+    let maxMySeq = 0;
+    for (const ev of this.events.values()) {
+      if (ev.author.deviceId === myId && ev.seq > maxMySeq) maxMySeq = ev.seq;
+    }
+    if (maxMySeq > this.seqCounter) this.seqCounter = maxMySeq;
+    if (maxMySeq > 0) advanceSeqFloor(myId, maxMySeq);
+  }
+
+  private mergePeersList(): PeerInfo[] {
+    const byId = new Map<string, PeerInfo>();
+    for (const p of this.candidates) byId.set(p.id, p);
+    for (const [id, p] of this.manualPeers) {
+      if (!byId.has(id)) byId.set(id, p);
+    }
+    for (const id of this.channels.keys()) {
+      if (!byId.has(id)) {
+        byId.set(id, { id, name: this.knownNames.get(id) ?? id.slice(0, 8) });
+      }
+    }
+    return [...byId.values()];
+  }
+
+  private buildNearbyDevices(): NearbyDevice[] {
+    const now = Date.now();
+    for (const [tabId, tab] of this.bcPeers) {
+      if (now - tab.ts > 25_000) this.bcPeers.delete(tabId);
+    }
+    const list: NearbyDevice[] = [];
+    const seenIds = new Set<string>();
+    const add = (dev: NearbyDevice) => {
+      if (seenIds.has(dev.id)) return;
+      seenIds.add(dev.id);
+      list.push(dev);
+    };
+
+    for (const peerId of this.channels.keys()) {
+      const stats = this.peerStats.get(peerId);
+      const manual = this.manualPeers.get(peerId);
+      const cand = this.candidates.find((c) => c.id === peerId);
+      add({
+        id: peerId,
+        name: manual?.name || cand?.name || this.knownNames.get(peerId) || peerId.slice(0, 8),
+        transport: manual ? "qr-p2p" : "webrtc",
+        connected: true,
+        rttMs: stats?.rttMs ?? null,
+        lastSeen: stats?.lastSeen || null,
+      });
+    }
+    for (const peerId of this.nativePeers) {
+      const stats = this.peerStats.get(peerId);
+      add({
+        id: peerId,
+        name: getNativePeerName(peerId) || this.knownNames.get(peerId) || peerId.slice(0, 8),
+        transport: "native",
+        connected: true,
+        rttMs: stats?.rttMs ?? null,
+        lastSeen: stats?.lastSeen || null,
+      });
+    }
+    for (const [tabId, tab] of this.bcPeers) {
+      add({
+        id: tabId,
+        name: `${tab.name} (this device)`,
+        transport: "same-device",
+        connected: true,
+        rttMs: 0,
+        lastSeen: tab.ts,
+      });
+    }
+    for (const c of this.candidates) {
+      add({
+        id: c.id,
+        name: c.name || this.knownNames.get(c.id) || c.id.slice(0, 8),
+        transport: "lan-ws",
+        connected: false,
+        rttMs: null,
+        lastSeen: null,
+      });
+    }
+    return list;
+  }
+
+  private notifyInboundForEvent(ev: StoredEvent): void {
+    const sender = displayName(
+      ev.author.deviceId,
+      (ev.payload as { senderName?: string; name?: string })?.senderName ||
+        (ev.payload as { name?: string })?.name,
+    );
+    if (ev.type === "sos.created") {
+      const p = ev.payload as { kind?: string; severity?: string; note?: string };
+      const isEmerg = p.kind !== "help";
+      notifyInboundEvent({
+        kind: isEmerg ? "sos" : "help",
+        title: isEmerg ? `SOS Emergency from ${sender}` : `Help request from ${sender}`,
+        body: p.note || `${p.severity ?? "urgent"} alert received on the mesh`,
+        tag: `sos-${ev.entityId}`,
+        urgent: isEmerg || p.severity === "critical",
+      });
+    } else if (ev.type === "hazard.created") {
+      const p = ev.payload as { kind?: string; note?: string };
+      notifyInboundEvent({
+        kind: "hazard",
+        title: `Hazard reported (${p.kind ?? "area"})`,
+        body: p.note || `Reported nearby by ${sender}`,
+        tag: `haz-${ev.entityId}`,
+      });
+    } else if (ev.type === "checkin.created") {
+      const p = ev.payload as { name?: string };
+      notifyInboundEvent({
+        kind: "checkin",
+        title: `${p.name || sender} shared location / safe`,
+        body: "Visible on your map & nearby activity feed.",
+        tag: `chk-${ev.author.deviceId}`,
+      });
+    } else if (ev.type === "chat.message") {
+      const p = ev.payload as { ch?: string; text?: string };
+      if (p.text) {
+        notifyInboundEvent({
+          kind: "chat",
+          title: `${sender} · #${p.ch ?? "general"}`,
+          body: p.text.slice(0, 120),
+          tag: `chat-${p.ch ?? "general"}`,
+        });
+      }
+    }
+  }
+
   private rebuild() {
+    this.syncSeqFromEvents();
     const events = [...this.events.values()];
     const views = buildViews(events, {
       sos: [...this.legacySos.values()],
@@ -160,16 +386,33 @@ class Mesh {
       checkins: [...this.legacyCheckins.values()],
       shelters: [...this.legacyShelters.values()],
     });
+    for (const c of views.checkins) {
+      if (c.name) this.knownNames.set(c.deviceId, c.name);
+    }
+    for (const m of views.messages) {
+      if (m.senderName) this.knownNames.set(m.from, m.senderName);
+    }
     let rejectedEvents = 0;
+    const myId = getDeviceId();
     for (const ev of events) {
-      if (!verifyEventEnvelope(ev)) rejectedEvents++;
+      const check = verifyEventEnvelope(ev);
+      if (!check.ok) {
+        rejectedEvents++;
+        continue;
+      }
+      if (!this.knownEventIds.has(ev.eventId)) {
+        this.knownEventIds.add(ev.eventId);
+        if (this.hydrated && ev.author.deviceId !== myId) {
+          this.notifyInboundForEvent(ev);
+        }
+      }
     }
     // Evidence: a portal-signed status event for one of MY entities upgrades
     // the delivery state (acknowledged only from verified evidence).
     for (const raw of events) {
       if (raw.type === "status.changed" && verifyEventEnvelope(raw).ok) {
         const entity = [...events].find((e) => e.entityId === raw.entityId);
-        if (entity?.author.deviceId === getDeviceId()) {
+        if (entity?.author.deviceId === myId) {
           const status = (raw.payload as { status: string }).status;
           const state: DeliveryState =
             status === "open" ? "received_by_server" : "acknowledged_by_responder";
@@ -177,14 +420,18 @@ class Mesh {
         }
       }
     }
+    const nearbyDevices = this.buildNearbyDevices();
     useNet.setState({
       ...views,
+      peers: this.mergePeersList(),
+      nearbyDevices,
       meshHealth: this.health(rejectedEvents),
     });
   }
 
   private health(rejectedEvents: number): MeshHealth {
-    const connected = this.nativeTransport ? this.nativePeers.size : this.channels.size;
+    const connected =
+      (this.nativeTransport ? this.nativePeers.size : this.channels.size) + this.bcPeers.size;
     return {
       peerCount: connected,
       mode: connected === 0 ? "isolated" : connected === 1 ? "p2p" : "mesh",
@@ -208,10 +455,24 @@ class Mesh {
   }
 
   private async storeEvent(event: StoredEvent, opts: { outbox?: boolean } = {}): Promise<void> {
-    this.seqCounter = Math.max(this.seqCounter, event.seq + 1);
+    if (event.author.deviceId === getDeviceId()) {
+      this.seqCounter = Math.max(this.seqCounter, event.seq);
+      advanceSeqFloor(event.author.deviceId, event.seq);
+    }
     this.events.set(event.eventId, event);
     // Local mutations queue for portal delivery; relayed/server events do not.
-    if (opts.outbox) void enqueue(event);
+    if (opts.outbox) {
+      void enqueue(event);
+      this.bc?.postMessage({ t: "event", ev: event });
+      if (this.ws?.readyState === WebSocket.OPEN) {
+        try {
+          this.ws.send(JSON.stringify({ t: "relay", event }));
+        } catch {
+          /* socket closed */
+        }
+      }
+      syncTrigger?.();
+    }
     this.rebuild();
   }
 
@@ -364,15 +625,23 @@ class Mesh {
   }
 
   async sendMessage(ch: Channel, text: string): Promise<ChatMessage> {
+    const senderName = myName() || undefined;
     const event = await createSignedEvent({
       type: "chat.message",
       entityId: uid(),
-      payload: { ch, text },
+      payload: { ch, text, ...(senderName ? { senderName } : {}) },
     });
     await this.storeEvent(event, { outbox: true });
     // P4: chat must never delay a rescue.
     await this.broadcastEvent(event, PRIORITY.P4_CHAT);
-    return { id: event.entityId, ch, from: event.author.deviceId, text, ts: event.ts };
+    return {
+      id: event.entityId,
+      ch,
+      from: event.author.deviceId,
+      ...(senderName ? { senderName } : {}),
+      text,
+      ts: event.ts,
+    };
   }
 
   async createCheckin(lat: number, lng: number): Promise<void> {
@@ -392,12 +661,42 @@ class Mesh {
 
   /* ----- server reconciliation (applied by sync v2) ----- */
 
+  /** Import a third-party verified event (e.g. scanned QR SOS or BCE1 QR/NFC transfer),
+   * store locally, broadcast across P2P mesh, and queue in outbox for data-mule delivery. */
+  async importRelayedEvent(event: StoredEvent): Promise<boolean> {
+    if (!verifyEventEnvelope(event).ok) return false;
+    if (!this.events.get(event.eventId)) {
+      await this.storeEvent(event, { outbox: true });
+      const prio = event.type === "sos.created" ? PRIORITY.P0_CRITICAL : PRIORITY.P2_INCIDENT;
+      await this.broadcastEvent(event, prio);
+    }
+    return true;
+  }
+
+  /** Export a local or stored signed event as a compact `BCE1:` QR/NFC code. */
+  exportEventCode(entityId: string): string | null {
+    const ev = this.lastEventFor(entityId);
+    if (!ev) return null;
+    return encodeEventTransfer(ev as unknown as Record<string, unknown>);
+  }
+
+  /** Decode, verify, and import a `BCE1:` QR/NFC transfer code. */
+  async importEventCode(raw: string): Promise<{ ok: boolean; type?: string; reason?: string }> {
+    const decoded = decodeEventTransfer(raw);
+    if (!decoded) return { ok: false, reason: "Invalid BCE1 transfer code" };
+    const check = verifyEventEnvelope(decoded);
+    if (!check.ok) return { ok: false, reason: check.reason };
+    const ev = decoded as unknown as StoredEvent;
+    await this.importRelayedEvent(ev);
+    return { ok: true, type: ev.type };
+  }
+
   /** Store verified events pulled from the portal (cursor-based pull). */
   async applyServerEvents(events: StoredEvent[]): Promise<{ applied: number; rejected: number }> {
     let applied = 0;
     let rejected = 0;
     for (const raw of events) {
-      if (!verifyEventEnvelope(raw)) {
+      if (!verifyEventEnvelope(raw).ok) {
         rejected++;
         continue;
       }
@@ -418,13 +717,24 @@ class Mesh {
             publishedAt: number | null;
             status: string;
           };
+          let isNewAlert = false;
           useNet.setState((s) => {
             const existing = s.officialAlerts.find(
               (a) => a.alertId === alert.alertId && a.version >= alert.version,
             );
             if (existing) return s;
+            isNewAlert = true;
             return { officialAlerts: [alert, ...s.officialAlerts].slice(0, 50) };
           });
+          if (isNewAlert && alert.status === "published") {
+            notifyInboundEvent({
+              kind: "alert",
+              title: `Official alert: ${alert.title}`,
+              body: alert.instructions || alert.authority,
+              tag: `alert-${alert.alertId}-v${alert.version}`,
+              urgent: alert.severity === "extreme" || alert.severity === "severe",
+            });
+          }
         }
         applied++;
         continue;
@@ -628,7 +938,7 @@ class Mesh {
       }
       const accepted: string[] = [];
       for (const raw of batch.events ?? []) {
-        if (!verifyEventEnvelope(raw)) {
+        if (!verifyEventEnvelope(raw).ok) {
           useNet.setState((s) => ({
             meshHealth: { ...s.meshHealth, rejectedEvents: s.meshHealth.rejectedEvents + 1 },
           }));
@@ -682,6 +992,7 @@ class Mesh {
           backlog: number;
           battery: number | null;
         };
+        this.gatewayUpdatedAt.set(adv.deviceId, Date.now());
         useNet.setState((s) => ({
           gatewayScores: {
             ...s.gatewayScores,
@@ -718,17 +1029,40 @@ class Mesh {
   }
 
   private syncPeers(peers: PeerInfo[]) {
-    useNet.setState({ peers });
+    for (const p of peers) {
+      if (p.name) this.knownNames.set(p.id, p.name);
+    }
     this.candidates = peers;
+    useNet.setState({ peers: this.mergePeersList() });
     const live = new Set(peers.map((p) => p.id));
     for (const id of [...this.pcs.keys()]) {
-      if (!live.has(id)) this.dropPeer(id);
+      // Never kill an already-open DataChannel or manually-paired offline peer
+      // just because signalling presence blipped or reconnected.
+      if (!live.has(id) && !this.channels.has(id) && !this.manualPeers.has(id)) {
+        this.dropPeer(id);
+      }
     }
     this.healTopology();
   }
 
+  private pruneStaleGateways(): void {
+    const now = Date.now();
+    const stale: string[] = [];
+    for (const [id, at] of this.gatewayUpdatedAt) {
+      if (now - at > 60_000) stale.push(id);
+    }
+    if (stale.length === 0) return;
+    for (const id of stale) this.gatewayUpdatedAt.delete(id);
+    useNet.setState((s) => {
+      const next = { ...s.gatewayScores };
+      for (const id of stale) delete next[id];
+      return { gatewayScores: next };
+    });
+  }
+
   /** Dial up to the cap, preferring the highest-scoring candidates. */
   private healTopology(): void {
+    this.pruneStaleGateways();
     const byScore = [...this.candidates].sort(
       (a, b) => this.peerScore(b.id) - this.peerScore(a.id),
     );
@@ -743,10 +1077,36 @@ class Mesh {
     void TARGET_PEERS; // target documented; cap-first healing approaches it naturally
   }
 
+  private rtcConfig(forceOffline = false): RTCConfiguration {
+    if (!forceOffline && typeof navigator !== "undefined" && navigator.onLine) {
+      return {
+        iceServers: [{ urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] }],
+      };
+    }
+    return { iceServers: [] };
+  }
+
+  private clearDialTimer(peerId: string): void {
+    const t = this.dialTimers.get(peerId);
+    if (t !== undefined) {
+      window.clearTimeout(t);
+      this.dialTimers.delete(peerId);
+    }
+  }
+
   private dial(peerId: string) {
     if (this.nativeTransport) return; // native nearby handles discovery/dialing itself
     if (this.pcs.has(peerId) || this.dialing.has(peerId)) return; // duplicate prevention
     this.dialing.add(peerId);
+    this.clearDialTimer(peerId);
+    this.dialTimers.set(
+      peerId,
+      window.setTimeout(() => {
+        if (this.dialing.has(peerId) && !this.channels.has(peerId)) {
+          this.dropPeer(peerId);
+        }
+      }, 12_000),
+    );
     const pc = this.newPeer(peerId);
     const dc = pc.createDataChannel("mesh");
     this.wireChannel(peerId, dc);
@@ -757,13 +1117,12 @@ class Mesh {
       .then((o) => pc.setLocalDescription(o))
       .then(() => this.signal(peerId, { sdp: pc.localDescription?.toJSON() }))
       .catch(() => {
-        this.dialing.delete(peerId);
         this.dropPeer(peerId);
       });
   }
 
-  private newPeer(peerId: string): RTCPeerConnection {
-    const pc = new RTCPeerConnection({ iceServers: [] });
+  private newPeer(peerId: string, forceOffline = false): RTCPeerConnection {
+    const pc = new RTCPeerConnection(this.rtcConfig(forceOffline));
     this.pcs.set(peerId, pc);
     pc.onconnectionstatechange = () => {
       if (["failed", "disconnected", "closed"].includes(pc.connectionState)) {
@@ -786,6 +1145,13 @@ class Mesh {
           pc.onicecandidate = (e) => {
             if (e.candidate) this.signal(from, { candidate: e.candidate.toJSON() });
           };
+        } else if (data.sdp.type === "offer" && pc.signalingState !== "stable") {
+          // Glare resolution: lexicographically larger deviceId acts as polite peer.
+          if (getDeviceId() > from) {
+            await pc.setLocalDescription({ type: "rollback" } as RTCSessionDescriptionInit);
+          } else {
+            return;
+          }
         }
         await pc.setRemoteDescription(data.sdp);
         if (data.sdp.type === "offer") {
@@ -812,8 +1178,10 @@ class Mesh {
   }
 
   private dropPeer(peerId: string) {
+    this.clearDialTimer(peerId);
     this.dialing.delete(peerId);
     this.channels.delete(peerId);
+    this.manualPeers.delete(peerId);
     const pc = this.pcs.get(peerId);
     if (pc) {
       pc.onicecandidate = null;
@@ -830,13 +1198,10 @@ class Mesh {
     this.rebuild();
   }
 
-  private teardownPeers() {
-    for (const id of [...this.pcs.keys()]) this.dropPeer(id);
-    this.channels.clear();
-  }
-
   private wireChannel(peerId: string, dc: RTCDataChannel) {
+    dc.binaryType = "arraybuffer";
     dc.onopen = () => {
+      this.clearDialTimer(peerId);
       this.dialing.delete(peerId);
       this.channels.set(peerId, dc);
       // Full-state bootstrap; derived views re-verify every event.
@@ -844,12 +1209,139 @@ class Mesh {
       this.rebuild();
     };
     dc.onmessage = (e) => {
-      void this.onFrame(peerId, new Uint8Array(e.data));
+      if (e.data instanceof ArrayBuffer) {
+        void this.onFrame(peerId, new Uint8Array(e.data));
+      } else if (ArrayBuffer.isView(e.data)) {
+        void this.onFrame(
+          peerId,
+          new Uint8Array(e.data.buffer, e.data.byteOffset, e.data.byteLength),
+        );
+      } else if (typeof Blob !== "undefined" && e.data instanceof Blob) {
+        void e.data.arrayBuffer().then((buf) => this.onFrame(peerId, new Uint8Array(buf)));
+      }
     };
     dc.onclose = () => {
       this.channels.delete(peerId);
+      this.manualPeers.delete(peerId);
       this.rebuild();
     };
+  }
+
+  /* ----- serverless offline WebRTC pairing (QR / compact code, zero server) ----- */
+
+  private waitForIce(pc: RTCPeerConnection, timeoutMs = 1200): Promise<void> {
+    if (pc.iceGatheringState === "complete") return Promise.resolve();
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        pc.removeEventListener("icegatheringstatechange", onChange);
+        resolve();
+      };
+      const onChange = () => {
+        if (pc.iceGatheringState === "complete") finish();
+      };
+      pc.addEventListener("icegatheringstatechange", onChange);
+      window.setTimeout(finish, timeoutMs);
+    });
+  }
+
+  /** Host side: create an offline WebRTC offer bundle (SDP + LAN ICE candidates). */
+  async createOfflineOffer(): Promise<{ sessionId: string; code: string }> {
+    this.startTimers();
+    const sessionId = uid();
+    const pc = new RTCPeerConnection(this.rtcConfig(true));
+    const dc = pc.createDataChannel("mesh");
+    this.offlinePending.set(sessionId, { pc });
+    // Store channel once peer completes answer; peerId updated upon accept.
+    dc.binaryType = "arraybuffer";
+    (pc as unknown as { _pendingDc?: RTCDataChannel })._pendingDc = dc;
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await this.waitForIce(pc);
+    const local = pc.localDescription;
+    if (!local?.sdp) throw new Error("failed to create offline offer");
+    const code = encodePairingCode({
+      v: 1,
+      id: getDeviceId(),
+      name: myName() || getDeviceId().slice(0, 8),
+      sdp: { type: "offer", sdp: local.sdp },
+    });
+    return { sessionId, code };
+  }
+
+  /** Joiner side: accept an offline offer code and produce an answer code. */
+  async acceptOfflineOffer(
+    offerCode: string,
+  ): Promise<{ peerId: string; peerName: string; answerCode: string }> {
+    this.startTimers();
+    const bundle = decodePairingCode(offerCode);
+    if (!bundle || bundle.sdp.type !== "offer") {
+      throw new Error("Invalid offline invite code");
+    }
+    if (bundle.id === getDeviceId()) {
+      throw new Error("Cannot pair a device with itself");
+    }
+    if (this.pcs.has(bundle.id)) this.dropPeer(bundle.id);
+    const pc = this.newPeer(bundle.id, true);
+    this.manualPeers.set(bundle.id, { id: bundle.id, name: bundle.name });
+    this.knownNames.set(bundle.id, bundle.name);
+    pc.ondatachannel = (e) => this.wireChannel(bundle.id, e.channel);
+    await pc.setRemoteDescription(bundle.sdp);
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+    await this.waitForIce(pc);
+    const local = pc.localDescription;
+    if (!local?.sdp) throw new Error("failed to create offline answer");
+    const answerCode = encodePairingCode({
+      v: 1,
+      id: getDeviceId(),
+      name: myName() || getDeviceId().slice(0, 8),
+      sdp: { type: "answer", sdp: local.sdp },
+    });
+    this.rebuild();
+    return { peerId: bundle.id, peerName: bundle.name, answerCode };
+  }
+
+  /** Host side: complete offline pairing with the joiner's answer code. */
+  async completeOfflineAnswer(
+    sessionId: string,
+    answerCode: string,
+  ): Promise<{ peerId: string; peerName: string }> {
+    const pending = this.offlinePending.get(sessionId);
+    if (!pending) throw new Error("No active pairing invite — generate a new invite first");
+    const bundle = decodePairingCode(answerCode);
+    if (!bundle || bundle.sdp.type !== "answer") {
+      throw new Error("Invalid offline answer code");
+    }
+    this.offlinePending.delete(sessionId);
+    if (this.pcs.has(bundle.id)) this.dropPeer(bundle.id);
+    const pc = pending.pc;
+    const dc = (pc as unknown as { _pendingDc?: RTCDataChannel })._pendingDc;
+    this.pcs.set(bundle.id, pc);
+    this.manualPeers.set(bundle.id, { id: bundle.id, name: bundle.name });
+    this.knownNames.set(bundle.id, bundle.name);
+    pc.onconnectionstatechange = () => {
+      if (["failed", "disconnected", "closed"].includes(pc.connectionState)) {
+        this.dropPeer(bundle.id);
+      }
+    };
+    if (dc) this.wireChannel(bundle.id, dc);
+    await pc.setRemoteDescription(bundle.sdp);
+    this.rebuild();
+    return { peerId: bundle.id, peerName: bundle.name };
+  }
+
+  cancelOfflineOffer(sessionId: string): void {
+    const pending = this.offlinePending.get(sessionId);
+    if (!pending) return;
+    this.offlinePending.delete(sessionId);
+    try {
+      pending.pc.close();
+    } catch {
+      /* ignore */
+    }
   }
 
   /* ----- timers: healing, pings, gateway advertisements ----- */
@@ -859,6 +1351,7 @@ class Mesh {
     this.timersStarted = true;
     this.healTimer = window.setInterval(() => {
       this.healTopology();
+      this.sendBcHello();
       if (this.ws?.readyState === WebSocket.OPEN) this.hello();
     }, HEAL_INTERVAL_MS);
     this.pingTimer = window.setInterval(() => {
@@ -892,7 +1385,12 @@ class Mesh {
   private initTransport(): void {
     if (this.nativeTransport) return;
     if (nativeBridgeAvailable()) {
-      const native = createNativeTransport();
+      const native = createNativeTransport(() => {
+        this.nativeTransport = null;
+        this.nativePeers.clear();
+        console.warn("[mesh] native transport unavailable, falling back to WebRTC");
+        this.rebuild();
+      });
       if (native) {
         this.nativeTransport = native;
         native.onFrame((peerId, frame) => {
@@ -908,10 +1406,19 @@ class Mesh {
     console.info("[mesh] transport: webrtc (portal signalling)");
   }
 
+  /** Public trigger to initialize / retry the native Bluetooth + Wi-Fi Direct
+   * Nearby transport after runtime permissions are granted. */
+  enableNativeTransport(): void {
+    this.initTransport();
+  }
+
   /** Native peer set changed: bootstrap newcomers with full state and refresh health. */
   private onNativePeersChanged(): void {
-    this.nativeTransport?.connectedPeers(); // async bridge — snapshot syncs through peerHandlers
-    this.broadcastFrame(FrameType.Yjs, Y.encodeStateAsUpdate(this.doc), PRIORITY.P2_INCIDENT);
+    const live = this.nativeTransport?.connectedPeers() ?? [];
+    this.nativePeers = new Set(live);
+    if (live.length > 0) {
+      this.broadcastFrame(FrameType.Yjs, Y.encodeStateAsUpdate(this.doc), PRIORITY.P2_INCIDENT);
+    }
     this.rebuild();
   }
 
@@ -926,6 +1433,7 @@ class Mesh {
 
   connect() {
     this.initTransport();
+    this.startTimers();
     const url = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/mesh`;
     try {
       this.ws = new WebSocket(url);
@@ -937,10 +1445,16 @@ class Mesh {
       this.backoff = 1000;
       useNet.setState({ conn: "online" });
       this.hello();
-      this.startTimers();
     };
     this.ws.onmessage = (e) => {
-      let m: { t: string; peers?: PeerInfo[]; from?: string; data?: unknown };
+      let m: {
+        t: string;
+        peers?: PeerInfo[];
+        from?: string;
+        data?: unknown;
+        event?: StoredEvent;
+        error?: string;
+      };
       try {
         m = JSON.parse(e.data);
       } catch {
@@ -948,10 +1462,22 @@ class Mesh {
       }
       if (m.t === "peers" && m.peers) this.syncPeers(m.peers);
       else if (m.t === "signal" && m.from) void this.onSignal(m.from, m.data);
+      else if (m.t === "relay" && m.event) {
+        if (verifyEventEnvelope(m.event).ok && !this.events.get(m.event.eventId)) {
+          void this.storeEvent(m.event);
+        }
+      } else if (m.t === "sync.wake") {
+        syncTrigger?.();
+      } else if (m.t === "error" && m.error === "id already in use") {
+        // Stale socket from a fast page reload may still be timing out; retry hello shortly.
+        window.setTimeout(() => this.hello(), 2500);
+      }
     };
     this.ws.onclose = () => {
-      useNet.setState({ conn: "offline", peers: [] });
-      this.teardownPeers();
+      this.candidates = [];
+      this.dialing.clear();
+      // Keep active P2P WebRTC DataChannels & manually-paired peers alive offline!
+      useNet.setState({ conn: "offline", peers: this.mergePeersList() });
       this.scheduleReconnect();
     };
     this.ws.onerror = () => this.ws?.close();
@@ -1013,9 +1539,13 @@ export function setIdentity(name: string): Me {
   return me;
 }
 
-/** Chat display names: event authors are device ids; presence supplies callsigns. */
-export function displayName(deviceId: string): string {
+/** Chat display names: event authors are device ids; presence + event metadata supply callsigns. */
+export function displayName(deviceId: string, senderName?: string): string {
   if (deviceId === getDeviceId()) return myName() || "you";
+  if (senderName) return senderName;
   const peer = useNet.getState().peers.find((p) => p.id === deviceId);
-  return peer?.name ?? deviceId.slice(0, 8);
+  if (peer?.name) return peer.name;
+  const checkin = useNet.getState().checkins.find((c) => c.deviceId === deviceId);
+  if (checkin?.name) return checkin.name;
+  return deviceId.slice(0, 8);
 }

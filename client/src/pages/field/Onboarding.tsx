@@ -1,7 +1,9 @@
 import { useState } from "react";
 import { motion } from "motion/react";
-import { setIdentity } from "../../lib/net";
+import { setIdentity, mesh } from "../../lib/net";
 import { ensureIdentity } from "../../lib/identity";
+import { isCapacitorNative, requestNativeNearbyPermissions } from "../../lib/native";
+import { requestNotificationPermission } from "../../lib/notify";
 
 export default function Onboarding() {
   const [name, setName] = useState("");
@@ -21,6 +23,12 @@ export default function Onboarding() {
       );
     }
     setIdentity(name.trim());
+    if (isCapacitorNative()) {
+      void requestNativeNearbyPermissions().then((ok) => {
+        if (ok) mesh.enableNativeTransport();
+      });
+      void requestNotificationPermission();
+    }
   };
 
   return (

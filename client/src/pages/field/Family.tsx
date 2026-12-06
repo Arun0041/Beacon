@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Home, Loader2, MapPin, ShieldCheck, UserPlus, X } from "lucide-react";
 import { api } from "../../lib/api";
 import { communityIdentity } from "../../lib/community";
+import { mesh } from "../../lib/net";
 import { getDeviceId, useNet } from "../../lib/store";
 import { toast } from "../../lib/toast";
 import { getLocation } from "../../lib/geo";
@@ -29,18 +30,37 @@ const STATUS_STYLE: Record<string, { label: string; cls: string }> = {
 };
 
 const GROUP_KEY = "beacon.family.groupId";
+const cacheKey = (gid: string) => `beacon.family.cache.${gid}`;
+const sharingKey = (gid: string) => `beacon.family.sharing.${gid}`;
+const pendingShareKey = (gid: string) => `beacon.family.pendingShare.${gid}`;
+
+function loadCachedStatus(gid: string | null): FamilyStatus | null {
+  if (!gid) return null;
+  try {
+    const raw = localStorage.getItem(cacheKey(gid));
+    return raw ? (JSON.parse(raw) as FamilyStatus) : null;
+  } catch {
+    return null;
+  }
+}
 
 /** Family safety + reunification: voluntary location sharing, status from
  * fresh evidence only, meeting points, E2E family messages. */
 export default function Family() {
   const me = useNet((s) => s.me);
+  const meshCheckins = useNet((s) => s.checkins);
   const [groupId, setGroupId] = useState<string | null>(localStorage.getItem(GROUP_KEY));
-  const [status, setStatus] = useState<FamilyStatus | null>(null);
+  const [status, setStatus] = useState<FamilyStatus | null>(() =>
+    loadCachedStatus(localStorage.getItem(GROUP_KEY)),
+  );
   const [loading, setLoading] = useState(true);
   const [joinToken, setJoinToken] = useState("");
   const [groupName, setGroupName] = useState("");
   const [busy, setBusy] = useState(false);
-  const [sharing, setSharing] = useState(false);
+  const [sharing, setSharing] = useState<boolean>(() => {
+    const gid = localStorage.getItem(GROUP_KEY);
+    return gid ? localStorage.getItem(sharingKey(gid)) === "1" : false;
+  });
 
   const refresh = useCallback(async () => {
     if (!groupId) {
@@ -48,9 +68,23 @@ export default function Family() {
       return;
     }
     try {
-      setStatus(await api.familyStatus(groupId));
+      // Flush any offline location-share toggle queued while portal was unreachable.
+      const pendingRaw = localStorage.getItem(pendingShareKey(groupId));
+      if (pendingRaw) {
+        try {
+          const pending = JSON.parse(pendingRaw) as Record<string, unknown>;
+          await api.familyLocationShare(groupId, pending);
+          localStorage.removeItem(pendingShareKey(groupId));
+        } catch {
+          /* still offline or transient error — keep queued */
+        }
+      }
+      const fresh = await api.familyStatus(groupId);
+      localStorage.setItem(cacheKey(groupId), JSON.stringify(fresh));
+      setStatus(fresh);
     } catch {
-      setStatus(null);
+      const cached = loadCachedStatus(groupId);
+      if (cached) setStatus(cached);
     } finally {
       setLoading(false);
     }
@@ -61,6 +95,28 @@ export default function Family() {
     const t = setInterval(() => void refresh(), 20000);
     return () => clearInterval(t);
   }, [refresh]);
+
+  // Overlay fresher offline mesh check-ins onto cached/server family members.
+  const displayStatus: FamilyStatus | null = status
+    ? {
+        ...status,
+        members: status.members.map((m) => {
+          const mc = meshCheckins.find((c) => c.deviceId === m.deviceId);
+          if (!mc) return m;
+          const serverTs = m.lastLocation?.ts ?? 0;
+          if (mc.ts > serverTs) {
+            return {
+              ...m,
+              status: m.status === "awaiting_update" || m.status === "unknown" ? "safe" : m.status,
+              lastLocation: { lat: mc.lat, lng: mc.lng, ts: mc.ts },
+              locationFresh: Date.now() - mc.ts < 30 * 60_000,
+              evidenceAgeMs: Math.max(0, Date.now() - mc.ts),
+            };
+          }
+          return m;
+        }),
+      }
+    : null;
 
   const create = async () => {
     if (busy || !groupName.trim() || !me) return;
@@ -119,32 +175,41 @@ export default function Family() {
     if (!groupId || busy) return;
     setBusy(true);
     try {
-      const loc = await getLocation();
       if (sharing) {
-        // trust the server's sharing state, never the optimistic intent
-        const res = await api.familyLocationShare(groupId, {
-          deviceId: getDeviceId(),
-          share: false,
-        });
-        setSharing(res.sharing);
-        toast("Location sharing revoked", "Family can no longer see your location.", "ok");
+        const body = { deviceId: getDeviceId(), share: false };
+        localStorage.setItem(sharingKey(groupId), "0");
+        setSharing(false);
+        try {
+          const res = await api.familyLocationShare(groupId, body);
+          setSharing(res.sharing);
+          localStorage.removeItem(pendingShareKey(groupId));
+          toast("Location sharing revoked", "Family can no longer see your location.", "ok");
+        } catch {
+          localStorage.setItem(pendingShareKey(groupId), JSON.stringify(body));
+          toast("Revoked locally", "Will sync revocation when portal reconnects.", "info");
+        }
       } else {
+        const loc = await getLocation();
         if (!loc) {
           toast("No GPS fix", "Grant location permission or try again outdoors.", "error");
           return;
         }
-        const res = await api.familyLocationShare(groupId, {
-          deviceId: getDeviceId(),
-          share: true,
-          lat: loc.lat,
-          lng: loc.lng,
-        });
-        setSharing(res.sharing);
-        toast("Sharing with family", "Voluntary — revoke any time.", "ok");
+        // Always broadcast to offline P2P mesh first so nearby family sees it with zero internet.
+        await mesh.createCheckin(loc.lat, loc.lng);
+        const body = { deviceId: getDeviceId(), share: true, lat: loc.lat, lng: loc.lng };
+        localStorage.setItem(sharingKey(groupId), "1");
+        setSharing(true);
+        try {
+          const res = await api.familyLocationShare(groupId, body);
+          setSharing(res.sharing);
+          localStorage.removeItem(pendingShareKey(groupId));
+          toast("Sharing with family", "Voluntary — synced on mesh and portal.", "ok");
+        } catch {
+          localStorage.setItem(pendingShareKey(groupId), JSON.stringify(body));
+          toast("Shared on offline mesh", "Queued for portal sync when reachable.", "ok");
+        }
       }
       await refresh();
-    } catch {
-      toast("Location sharing unchanged", "Could not reach the portal — try again.", "error");
     } finally {
       setBusy(false);
     }
@@ -198,7 +263,7 @@ export default function Family() {
           <>
             <div className="flex items-center justify-between">
               <h2 className="text-[15px] font-semibold text-ink">
-                {status?.name || "Family group"}
+                {displayStatus?.name || "Family group"}
               </h2>
               <button
                 className="text-[12px] font-medium text-red"
@@ -211,14 +276,14 @@ export default function Family() {
                 Leave view
               </button>
             </div>
-            {status?.meetingPoint.text && (
+            {displayStatus?.meetingPoint.text && (
               <div className="flex items-start gap-2 rounded-xl border border-blueline bg-bluebg px-3 py-2.5 text-[12.5px] text-blue">
                 <MapPin size={14} className="mt-0.5 flex-none" />
-                <span>Family meeting point: {status.meetingPoint.text}</span>
+                <span>Family meeting point: {displayStatus.meetingPoint.text}</span>
               </div>
             )}
             <div className="space-y-2">
-              {status?.members.map((m) => {
+              {displayStatus?.members.map((m) => {
                 const style = STATUS_STYLE[m.status] ?? STATUS_STYLE.unknown;
                 return (
                   <div key={m.deviceId} className="rounded-xl border border-line bg-surface p-3">
@@ -259,7 +324,7 @@ export default function Family() {
                 );
               })}
             </div>
-            {status && status.members.some((m) => m.deviceId === getDeviceId()) && (
+            {displayStatus && displayStatus.members.some((m) => m.deviceId === getDeviceId()) && (
               <div className="flex gap-2">
                 <button
                   className="btn btn-secondary flex-1"

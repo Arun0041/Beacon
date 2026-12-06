@@ -4,6 +4,7 @@ import QRCode from "qrcode";
 import {
   BatteryCharging,
   BatteryMedium,
+  Bell,
   Gauge,
   HeartPulse,
   Languages,
@@ -25,6 +26,13 @@ import { POWER_PROFILE, type PowerMode } from "@beacon/shared";
 import { currentMode, getManualMode, setManualMode } from "../../lib/power";
 import { getLanguage, LANGUAGES, setLanguage } from "../../lib/i18n";
 import { barcodeScannerSupported, buildQrPayload, importQrPayload } from "../../lib/qr";
+import {
+  isNotificationsEnabled,
+  notificationPermission,
+  requestNotificationPermission,
+  setNotificationsEnabled,
+} from "../../lib/notify";
+import NearbyDevices from "../../components/NearbyDevices";
 import { DELIVERY_LABELS } from "../../lib/types";
 
 type BarcodeDetectorLike = {
@@ -126,6 +134,8 @@ export default function Profile() {
   const [installable, setInstallable] = useState(canInstall());
   const [powerSel, setPowerSel] = useState<PowerMode | "auto">(getManualMode());
   const [lang, setLang] = useState(getLanguage());
+  const [notifyOn, setNotifyOn] = useState(isNotificationsEnabled());
+  const [notifyPerm, setNotifyPerm] = useState(notificationPermission());
 
   /* ---- Emergency QR: sign the active SOS into a portable payload ---- */
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
@@ -240,10 +250,12 @@ export default function Profile() {
       const res = await importQrPayload(raw);
       if (res.ok) {
         toast(
-          "SOS relayed",
-          res.duplicate
-            ? "The portal already had this SOS — no duplicate created."
-            : "Signature verified and forwarded to responders.",
+          res.queuedOffline ? "SOS saved offline" : "SOS relayed",
+          res.queuedOffline
+            ? "Signature verified — added to local mesh and queued for portal sync."
+            : res.duplicate
+              ? "The portal already had this SOS — no duplicate created."
+              : "Signature verified and forwarded to responders.",
           "ok",
         );
         setImportText("");
@@ -419,6 +431,36 @@ export default function Profile() {
           </div>
           <Toggle on={shake} onChange={(v) => void enableShake(v)} label="Shake to SOS" />
         </div>
+        <div className="card mt-3 flex items-center gap-3 p-4">
+          <span className="flex h-10 w-10 flex-none items-center justify-center rounded-xl bg-surface2">
+            <Bell size={18} className="text-ink2" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="text-[14px] font-semibold text-ink">Offline alerts & notifications</div>
+            <p className="mt-0.5 text-[12.5px] leading-snug text-ink2">
+              {notifyPerm === "granted"
+                ? "Alerts active for incoming mesh SOS, hazards, and messages."
+                : "Enable local alerts for incoming mesh SOS, hazards, and chat."}
+            </p>
+          </div>
+          <Toggle
+            on={notifyOn}
+            onChange={(v) => {
+              setNotificationsEnabled(v);
+              setNotifyOn(v);
+              if (v && notifyPerm === "default") {
+                void requestNotificationPermission().then((p) => setNotifyPerm(p));
+              }
+            }}
+            label="Offline alerts and notifications"
+          />
+        </div>
+      </section>
+
+      {/* nearby devices */}
+      <section className="mt-6">
+        <SectionTitle>Nearby devices</SectionTitle>
+        <NearbyDevices />
       </section>
 
       {/* device status — battery/signal live here now, not on the SOS page */}

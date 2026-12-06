@@ -20,14 +20,27 @@ import {
 import { parseEvent, SosCreatedPayloadSchema } from "@beacon/shared";
 import {
   chunkJson,
+  decodeEventTransfer,
+  decodePairingCode,
   DELIVERY_ORDER,
+  encodeEventTransfer,
+  encodePairingCode,
   gatewayScore,
   MESH_MAX_PEERS,
   planDials,
   raiseState,
   shouldPushNow,
 } from "../meshLogic";
-import { buildViews, setServerKey, verifyEventEnvelope, type StoredEvent } from "../events";
+import {
+  advanceSeqFloor,
+  buildViews,
+  setServerKey,
+  verifyEventEnvelope,
+  type StoredEvent,
+} from "../events";
+import { qrToStoredEvent } from "../qr";
+import { notifyInboundEvent } from "../notify";
+import { QR_PROTOCOL_VERSION, qrMaxAgeMs } from "@beacon/shared";
 import { useNet } from "../store";
 
 /* ---- gateway election + mesh policy ---- */
@@ -453,6 +466,157 @@ describe("store: gateway scores accumulate from advertisements", () => {
   it("records peer gateway scores", () => {
     useNet.setState({ gatewayScores: { "peer-a": gatewayScore(3, 0, 70) } });
     expect(useNet.getState().gatewayScores["peer-a"]).toBeGreaterThan(0);
+  });
+});
+
+describe("serverless offline WebRTC pairing codes", () => {
+  it("round-trips valid offer and answer bundles", () => {
+    const code = encodePairingCode({
+      v: 1,
+      id: "dev-abc",
+      name: "Amar",
+      sdp: { type: "offer", sdp: "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\n" },
+    });
+    expect(code.startsWith("BCN1:")).toBe(true);
+    const decoded = decodePairingCode(code);
+    expect(decoded).toEqual({
+      v: 1,
+      id: "dev-abc",
+      name: "Amar",
+      sdp: { type: "offer", sdp: "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\n" },
+    });
+  });
+
+  it("rejects malformed pairing codes", () => {
+    expect(decodePairingCode("not-a-code")).toBeNull();
+    expect(decodePairingCode("BCN1:invalid-base64")).toBeNull();
+  });
+});
+
+describe("chat.message derived views + monotonic seq floor", () => {
+  it("surfaces senderName on signed chat.message events", () => {
+    const msgEv = makeEvent({
+      type: "chat.message",
+      entityId: "msg-1",
+      seq: 1,
+      payload: { ch: "general", text: "Need water at gate 2", senderName: "Kiran" },
+    });
+    const views = buildViews([msgEv], {
+      sos: [],
+      hazards: [],
+      messages: [],
+      checkins: [],
+      shelters: [],
+    });
+    expect(views.messages).toHaveLength(1);
+    expect(views.messages[0]).toMatchObject({
+      id: "msg-1",
+      ch: "general",
+      text: "Need water at gate 2",
+      senderName: "Kiran",
+    });
+  });
+
+  it("persists monotonic sequence floor per device", () => {
+    advanceSeqFloor("dev-seq-test", 5);
+    advanceSeqFloor("dev-seq-test", 2);
+    expect(localStorage.getItem("beacon.seq.dev-seq-test")).toBe("5");
+  });
+});
+
+describe("offline QR SOS transfer + notifications + nearby devices", () => {
+  it("reconstructs a signature-verifiable StoredEvent from QrEmergencyPayload", () => {
+    const compactPayload = {
+      kind: "emergency" as const,
+      lat: 31.2537,
+      lng: 75.7033,
+      severity: "critical" as const,
+      category: "trapped",
+      tags: [],
+      note: "Need help at Block B",
+      manualLocation: false,
+      accessibility: [],
+      preferredLanguage: "",
+      evidence: [],
+      iceSealed: [],
+    };
+    const ev = makeEvent({
+      type: "sos.created",
+      entityId: "qr-entity-1",
+      seq: 10,
+      payload: compactPayload,
+    });
+    const qrPayload = {
+      qrVersion: QR_PROTOCOL_VERSION as 2,
+      payloadId: ev.eventId,
+      deviceId: ev.author.deviceId,
+      signingPublicKey: ev.author.signingPublicKey,
+      event: {
+        type: "sos.created" as const,
+        entityId: ev.entityId,
+        payload: {
+          kind: compactPayload.kind,
+          lat: compactPayload.lat,
+          lng: compactPayload.lng,
+          severity: compactPayload.severity,
+          category: compactPayload.category,
+          note: compactPayload.note,
+          manualLocation: false,
+        },
+        ts: ev.ts,
+        seq: ev.seq,
+        prevEventId: null,
+      },
+      sig: ev.sig,
+      issuedAt: Date.now(),
+      expiresAt: Date.now() + qrMaxAgeMs(),
+    };
+    const stored = qrToStoredEvent(qrPayload);
+    expect(verifyEventEnvelope(stored)).toEqual({ ok: true });
+  });
+
+  it("dispatches offline notifications without throwing in non-browser environments", () => {
+    expect(() =>
+      notifyInboundEvent({
+        kind: "sos",
+        title: "SOS Emergency",
+        body: "Received via mesh",
+        tag: "sos-test",
+        urgent: true,
+      }),
+    ).not.toThrow();
+  });
+
+  it("tracks nearbyDevices in store", () => {
+    useNet.setState({
+      nearbyDevices: [
+        {
+          id: "peer-1",
+          name: "Amar",
+          transport: "qr-p2p",
+          connected: true,
+          rttMs: 14,
+          lastSeen: Date.now(),
+        },
+      ],
+    });
+    expect(useNet.getState().nearbyDevices).toHaveLength(1);
+    expect(useNet.getState().nearbyDevices[0].transport).toBe("qr-p2p");
+  });
+
+  it("round-trips BCE1 signed chat/location transfers and verifies signature", () => {
+    const chatEv = makeEvent({
+      type: "chat.message",
+      entityId: "msg-qr-1",
+      seq: 11,
+      payload: { ch: "general", text: "Water point open", senderName: "Riya" },
+    });
+    const code = encodeEventTransfer(chatEv as unknown as Record<string, unknown>);
+    expect(code.startsWith("BCE1:")).toBe(true);
+    const decoded = decodeEventTransfer(code);
+    expect(decoded).not.toBeNull();
+    expect(verifyEventEnvelope(decoded)).toEqual({ ok: true });
+    expect(decodeEventTransfer("bad-code")).toBeNull();
   });
 });
 
